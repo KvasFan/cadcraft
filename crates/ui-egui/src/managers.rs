@@ -139,7 +139,7 @@ fn linetype(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let mut pick_lin = false;
     egui::Window::new("Linetype Manager").open(open).default_size(vec2(520.0, 360.0)).resizable(true).show(ctx, |ui| {
         ui.horizontal(|ui| {
-            craft_ui::ComboBox::from_id_salt("ltmgr_load").selected_text("Load...").width(110.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("ltmgr_load").selected_text("Load...").width(110.0).show_ui(ui, |ui| {
                 if library.is_empty() {
                     ui.label("Every library linetype is loaded.");
                 } else if ui.selectable_label(false, "All").clicked() {
@@ -519,7 +519,7 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
                             Field::Choice(key, label, v, choices) => {
                                 ui.label(*label);
                                 let mut picked = None;
-                                craft_ui::ComboBox::from_id_salt((cmd, *key)).selected_text(v.as_str()).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_salt((cmd, *key)).selected_text(v.as_str()).show_ui(ui, |ui| {
                                     for c in choices.iter() {
                                         if ui.selectable_label(c == v, c).clicked() && c != v {
                                             picked = Some(c.clone());
@@ -558,6 +558,14 @@ fn page_setup(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action 
     };
     let mut layouts: Vec<(u32, String, cadcraft_doc::PageSetup)> = d.layouts.iter().map(|l| (l.tab_order, l.name.clone(), l.page.clone())).collect();
     layouts.sort_by_key(|l| l.0);
+    let uid = app.session.state().ok().map(|s| s.uid);
+    if temp::<Option<u64>>(ctx, "pagesetup_origin") != Some(uid) {
+        ctx.data_mut(|d| {
+            d.remove::<String>(egui::Id::unique("pagesetup_sel"));
+            d.remove::<Vec<String>>(egui::Id::unique("pagesetup_picked"));
+        });
+        set_temp(ctx, "pagesetup_origin", uid);
+    }
     let shown = app.session.layout_space().layout().map(str::to_string);
     let mut sel = temp::<String>(ctx, "pagesetup_sel")
         .filter(|s| layouts.iter().any(|l| l.1 == *s))
@@ -795,7 +803,7 @@ fn page_rows(
                 .iter()
                 .find(|dv| dv.name.eq_ignore_ascii_case(&page.device))
                 .map_or_else(|| shown_label(device_label(page)).to_string(), device_name);
-            let combo = craft_ui::ComboBox::from_id_salt(salt.with("device")).selected_text(shown).width(230.0).show_ui(ui, |ui| {
+            let combo = egui::ComboBox::from_id_salt(salt.with("device")).selected_text(shown).width(230.0).show_ui(ui, |ui| {
                 if ui
                     .selectable_label(device_label(page) == "None", crate::tl!("None"))
                     .on_hover_text(crate::tl!("PDF on the paper chosen below"))
@@ -826,7 +834,7 @@ fn page_rows(
         let caption = ui.label(crate::tl!("Paper size"));
         ui.horizontal(|ui| {
             let combo =
-                craft_ui::ComboBox::from_id_salt(salt.with("paper")).selected_text(page.paper.as_str()).width(190.0).show_ui(ui, |ui| match device {
+                egui::ComboBox::from_id_salt(salt.with("paper")).selected_text(page.paper.as_str()).width(190.0).show_ui(ui, |ui| match device {
                     Some(dev) => {
                         for p in &dev.papers {
                             if ui.selectable_label(p.name == page.paper, &p.name).clicked() && (force || p.name != page.paper) {
@@ -889,7 +897,7 @@ fn page_rows(
             PageRowLabels::PlotDialog => crate::tl!("What to plot"),
         });
         ui.add_enabled_ui(rows.areas.len() > 1, |ui| {
-            let combo = craft_ui::ComboBox::from_id_salt(salt.with("area")).selected_text(area_label(&page.plot_area)).show_ui(ui, |ui| {
+            let combo = egui::ComboBox::from_id_salt(salt.with("area")).selected_text(area_label(&page.plot_area)).show_ui(ui, |ui| {
                 for a in rows.areas {
                     if ui.selectable_label(page.plot_area == *a, area_label(a)).clicked() && (force || page.plot_area != *a) {
                         change = Some(("plotArea", json!(a)));
@@ -979,7 +987,7 @@ fn page_rows(
         });
         ui.horizontal(|ui| {
             let combo =
-                craft_ui::ComboBox::from_id_salt(salt.with("styles")).selected_text(shown_label(style_label(page))).width(190.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(salt.with("styles")).selected_text(shown_label(style_label(page))).width(190.0).show_ui(ui, |ui| {
                     if ui.selectable_label(style_label(page) == "None", crate::tl!("None")).clicked() && (force || style_label(page) != "None") {
                         change = Some(("plotStyleTable", json!("None")));
                     }
@@ -1081,6 +1089,8 @@ const MODEL_AREAS: &[&str] = &["extents", "display", "limits", "window"];
 #[derive(Clone)]
 struct PlotState {
     generation: u32,
+    /// The drawing these settings are for (its session uid): another drawing shown starts over.
+    drawing: u64,
     /// "Model" or a layout name.
     target: String,
     /// The sheets OK plots, in tab order (`target` alone, until others are ticked). With several,
@@ -1109,6 +1119,7 @@ impl PlotState {
     fn new(generation: u32, target: String, page: cadcraft_doc::PageSetup, window: [f64; 4]) -> PlotState {
         PlotState {
             generation,
+            drawing: 0,
             sheets: vec![target.clone()],
             target,
             page,
@@ -1130,9 +1141,10 @@ impl PlotState {
 /// always the drawing, the sheet and the scale.
 fn stamp_template(page: Option<&cadcraft_doc::PageSetup>) -> String {
     let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // A name is copied into the template with its braces doubled, so it is never filled as a field.
     let (device, paper) = match page {
-        Some(p) => (if device_label(p) == "None" { "CADCraft PDF" } else { p.device.as_str() }, p.paper.as_str()),
-        None => ("{device}", "{paper}"),
+        Some(p) => ((if device_label(p) == "None" { "CADCraft PDF" } else { p.device.as_str() }).replace('{', "{{"), p.paper.replace('{', "{{")),
+        None => ("{device}".to_string(), "{paper}".to_string()),
     };
     format!("{{drawing}}, {{layout}}, {} UTC, {device}, {paper}, {{scale}}", crate::autosave::utc(secs))
 }
@@ -1167,9 +1179,15 @@ fn toggle_sheet(sheets: &mut Vec<String>, targets: &[String], name: &str, on: bo
 
 /// Drop the ticked sheets that no longer exist (`targets` lists those that do). With none left,
 /// `target` is the one; with exactly one left, that one is the target, which the dialog then edits
-/// and OK plots. Returns whether the target changed.
-fn sync_sheets(sheets: &mut Vec<String>, target: &mut String, targets: &[String]) -> bool {
+/// and OK plots. A deleted target gives way to the first ticked sheet left, or to `fallback` (the
+/// active tab) when none is. Returns whether the target changed.
+fn sync_sheets(sheets: &mut Vec<String>, target: &mut String, targets: &[String], fallback: &str) -> bool {
     sheets.retain(|n| targets.contains(n));
+    let mut changed = false;
+    if !targets.contains(target) {
+        *target = sheets.first().cloned().unwrap_or_else(|| fallback.to_string());
+        changed = true;
+    }
     if sheets.is_empty() {
         sheets.push(target.clone());
     }
@@ -1178,14 +1196,14 @@ fn sync_sheets(sheets: &mut Vec<String>, target: &mut String, targets: &[String]
             *target = only.clone();
             true
         }
-        _ => false,
+        _ => changed,
     }
 }
 
 /// The `plot` parameters for several sheets in one PDF: no device or page overrides, so each
 /// sheet plots with its own page setup.
 fn sheets_params(sheets: &[String]) -> Value {
-    json!({ "layouts": sheets, "layout": sheets.first(), "device": "None" })
+    json!({ "layouts": sheets, "device": "None" })
 }
 
 /// One line about a sheet's page setup for the summary shown with several sheets ticked.
@@ -1204,7 +1222,14 @@ fn preview_target(st: &PlotState) -> &str {
 /// asks for a PNG at that resolution instead of the device's output, on the same sheet.
 fn plot_params(st: &PlotState, preview_dpi: Option<f64>) -> Value {
     if preview_dpi.is_some() && st.sheets.len() > 1 {
-        return json!({ "layout": preview_target(st), "device": "None", "output": "png", "resolution": preview_dpi });
+        let mut p = json!({ "layout": preview_target(st), "device": "None", "output": "png", "resolution": preview_dpi });
+        // The stamp OK sends with several sheets, on the PDF they go to.
+        if st.stamp
+            && let Some(o) = p.as_object_mut()
+        {
+            o.insert("stamp".into(), json!(stamp_template(None).replace("{device}", "CADCraft PDF")));
+        }
+        return p;
     }
     let page = &st.page;
     let mut p = json!({
@@ -1249,7 +1274,8 @@ fn plot_params(st: &PlotState, preview_dpi: Option<f64>) -> Value {
             "plotStyleTable".into(),
             json!(if !st.with_styles || style_label(page) == "None" { "None" } else { page.plot_style_table.as_str() }),
         );
-        if st.stamp {
+        // SVG plots draw no stamp, so neither does their preview.
+        if st.stamp && output != "svg" {
             o.insert("stamp".into(), json!(stamp_template(Some(page))));
         }
         if st.target == "Model" {
@@ -1346,8 +1372,17 @@ fn device_where(device: Option<&cadcraft_doc::PlotterConfig>) -> String {
 /// paper, at what scale and with which options. OK prints on a system printer (and, with "Plot to
 /// file", writes the PDF too) or asks where to save the file (where the host has a file dialog),
 /// then runs `plot` with those settings.
+/// The Plot dialog's kept settings, if they are still the ones to show: from this opening of the
+/// dialog (`generation`) and for this drawing. Settings kept for another drawing (shown since,
+/// with layouts of the same names) are not this drawing's: the dialog starts again from its page
+/// setup.
+fn kept_plot_state(kept: Option<PlotState>, generation: u32, drawing: u64) -> Option<PlotState> {
+    kept.filter(|s| s.generation == generation && s.drawing == drawing)
+}
+
 fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let t = Tokens::get();
+    let drawing = app.session.state().map(|s| s.uid).unwrap_or_default();
     let Ok(d) = app.session.doc() else {
         no_drawing(ctx, "Plot", open);
         return None;
@@ -1357,17 +1392,18 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     layouts.sort_by_key(|l| l.0);
     targets.extend(layouts.into_iter().map(|l| l.1));
     let generation = PLOT_GEN.load(Ordering::Relaxed);
-    let mut st = temp::<PlotState>(ctx, "plot_state").filter(|s| s.generation == generation && targets.contains(&s.target)).unwrap_or_else(|| {
-        let target = app.session.layout_space().tab_name().to_string();
+    let active = app.session.layout_space().tab_name().to_string();
+    let mut st = kept_plot_state(temp::<PlotState>(ctx, "plot_state"), generation, drawing).unwrap_or_else(|| {
+        let target = active.clone();
         let mut ext = d.extents(&cadcraft_doc::Space::Model);
         if ext.is_empty() {
             ext = cadcraft_geom::Bounds2::new(cadcraft_geom::Vec2::ZERO, cadcraft_geom::Vec2::new(12.0, 9.0));
         }
         let page = plot_page(d, &target);
-        PlotState::new(generation, target, page, [ext.min.x, ext.min.y, ext.max.x, ext.max.y])
+        PlotState { drawing, ..PlotState::new(generation, target, page, [ext.min.x, ext.min.y, ext.max.x, ext.max.y]) }
     });
     // Layouts deleted since the dialog was last open drop out of the ticked sheets.
-    if sync_sheets(&mut st.sheets, &mut st.target, &targets) {
+    if sync_sheets(&mut st.sheets, &mut st.target, &targets, &active) {
         st.page = plot_page(d, &st.target);
     }
     let model = st.target == "Model";
@@ -1409,10 +1445,8 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                         plot_section(left, crate::tl!("Page setup"), |ui| {
                             egui::Grid::new("plot_layout_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                                 let caption = ui.label(crate::tl!("Layout"));
-                                let combo = craft_ui::ComboBox::from_id_salt("plot_layout")
-                                    .selected_text(tab_label(&st.target))
-                                    .width(190.0)
-                                    .show_ui(ui, |ui| {
+                                let combo =
+                                    egui::ComboBox::from_id_salt("plot_layout").selected_text(tab_label(&st.target)).width(190.0).show_ui(ui, |ui| {
                                         for n in &targets {
                                             if ui.selectable_label(*n == st.target, tab_label(n)).clicked()
                                                 && (*n != st.target || st.sheets.len() > 1)
@@ -1639,9 +1673,14 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                                     ui.end_row();
                                 }
                                 ui.label("");
-                                ui.checkbox(&mut st.stamp, crate::tl!("Plot stamp on")).on_hover_text(crate::tl!(
-                                    "A line at the sheet's lower-left corner: drawing, layout, date and time (UTC), device, paper and scale"
-                                ));
+                                // Several sheets make a PDF; one sheet's SVG has no stamp.
+                                ui.add_enabled_ui(several || offset_supported, |ui| {
+                                    ui.checkbox(&mut st.stamp, crate::tl!("Plot stamp on"))
+                                        .on_hover_text(crate::tl!(
+                                            "A line at the sheet's lower-left corner: drawing, layout, date and time (UTC), device, paper and scale"
+                                        ))
+                                        .on_disabled_hover_text(crate::tl!("SVG plots have no plot stamp; choose a PDF or PNG device"));
+                                });
                                 ui.end_row();
                                 if !several && !model {
                                     ui.label("");
@@ -1853,7 +1892,20 @@ fn sheet_sketch(ui: &mut egui::Ui, page: &cadcraft_doc::PageSetup, t: &Tokens) {
     let (w, h) = if page.landscape { (page.height_mm, page.width_mm) } else { (page.width_mm, page.height_mm) };
     ui.vertical(|ui| {
         // The dimension lines and their labels take the space the sheet leaves on its bottom and right.
-        let (rect, _) = ui.allocate_exact_size(vec2(140.0, 124.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(vec2(140.0, 124.0), Sense::hover());
+        // Screen readers get what the sketch shows: the sheet and its printable margins.
+        let mm = |v: f64| format!("{v:.1}");
+        let [ml, mb, mr, mt] = page.margins_mm.map(mm);
+        let described = crate::tf!(
+            "Sheet {w} × {h} mm, unprintable margins left {l}, bottom {b}, right {r}, top {t} mm",
+            w = mm(w),
+            h = mm(h),
+            l = ml,
+            b = mb,
+            r = mr,
+            t = mt
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, false, described.clone()));
         let area = egui::Rect::from_min_size(rect.min, rect.size() - vec2(30.0, 30.0));
         let k = (area.width() / w.max(1.0) as f32).min(area.height() / h.max(1.0) as f32);
         let sheet = egui::Rect::from_center_size(area.center(), vec2(w as f32 * k, h as f32 * k));
@@ -2009,6 +2061,10 @@ mod plot_dialog_tests {
         assert!(params.get("width").is_none() && params.get("margins").is_none(), "inherit that sheet's setup as the final multi-sheet plot does");
         st.target = "Layout2".into();
         assert_eq!(plot_params(&st, Some(150.0))["layout"], "Layout2");
+        assert!(params.get("stamp").is_none());
+        st.stamp = true;
+        let stamp = plot_params(&st, Some(150.0))["stamp"].as_str().unwrap().to_string();
+        assert!(stamp.contains("CADCraft PDF") && stamp.contains("{paper}"), "the stamp OK sends, on the PDF: {stamp}");
     }
 
     /// Choosing a device gives the page one of its papers and printable areas, and the plot parameters name them.
@@ -2163,6 +2219,33 @@ mod plot_dialog_tests {
         assert!(params.get("center").is_none() && params.get("offset").is_none(), "layout plots retain their page setup mapping");
     }
 
+    /// Settings kept for one drawing are not used for another drawing shown since, though both
+    /// have layouts of the same names (#2171 review).
+    #[test]
+    fn the_plot_dialog_starts_over_for_another_drawing() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let first = app.session.state().unwrap().uid;
+        let kept = PlotState { drawing: first, copies: 7, ..state("Layout1") };
+        assert_eq!(kept_plot_state(Some(kept.clone()), 0, first).map(|s| s.copies), Some(7), "kept for the same drawing");
+        app.run("new", json!({})).unwrap();
+        let second = app.session.state().unwrap().uid;
+        assert_ne!(first, second);
+        assert!(kept_plot_state(Some(kept), 0, second).is_none(), "another drawing starts from its own page setup");
+    }
+
+    /// An SVG plot draws no stamp: the dialog sends none for it, nor for its preview; PDF and PNG
+    /// keep it (#2171 review).
+    #[test]
+    fn an_svg_plot_sends_no_stamp() {
+        let mut st = state("Model");
+        st.stamp = true;
+        apply_page_change(&mut st.page, "device", &json!("CADCraft SVG"));
+        assert!(plot_params(&st, None).get("stamp").is_none());
+        assert!(plot_params(&st, Some(150.0)).get("stamp").is_none(), "nor the preview");
+        apply_page_change(&mut st.page, "device", &json!("CADCraft PNG"));
+        assert!(plot_params(&st, None).get("stamp").is_some());
+    }
+
     /// After picking a plot window on screen, the Plot dialog comes back with that window.
     #[test]
     fn window_pick_brings_the_dialog_back_with_the_picked_window() {
@@ -2217,20 +2300,27 @@ mod plot_sheets_tests {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // Nothing deleted: nothing changes, whatever the target (it may have been unticked).
         let (mut sheets, mut target) = (names(&["Layout1", "Layout2"]), "Sheet 3".to_string());
-        assert!(!sync_sheets(&mut sheets, &mut target, &t));
+        assert!(!sync_sheets(&mut sheets, &mut target, &t, "Model"));
         assert_eq!((sheets.as_slice(), target.as_str()), (names(&["Layout1", "Layout2"]).as_slice(), "Sheet 3"));
         // One of three ticked layouts is deleted while the target was not among them: two are left.
         let (mut sheets, mut target) = (names(&["Layout1", "Gone", "Layout2"]), "Sheet 3".to_string());
-        assert!(!sync_sheets(&mut sheets, &mut target, &t));
+        assert!(!sync_sheets(&mut sheets, &mut target, &t, "Model"));
         assert_eq!(sheets, ["Layout1", "Layout2"]);
         // One left: it becomes the target, so the dialog's single sheet is what OK plots.
         let (mut sheets, mut target) = (names(&["Gone", "Layout2"]), "Layout1".to_string());
-        assert!(sync_sheets(&mut sheets, &mut target, &t));
+        assert!(sync_sheets(&mut sheets, &mut target, &t, "Model"));
         assert_eq!((sheets, target.as_str()), (names(&["Layout2"]), "Layout2"));
         // None left: the target alone.
         let (mut sheets, mut target) = (names(&["Gone", "Also gone"]), "Layout1".to_string());
-        assert!(!sync_sheets(&mut sheets, &mut target, &t));
+        assert!(!sync_sheets(&mut sheets, &mut target, &t, "Model"));
         assert_eq!((sheets, target.as_str()), (names(&["Layout1"]), "Layout1"));
+        // The target itself deleted: a ticked sheet left takes over, else the active tab.
+        let (mut sheets, mut target) = (names(&["Gone", "Layout2", "Sheet 3"]), "Gone".to_string());
+        assert!(sync_sheets(&mut sheets, &mut target, &t, "Model"));
+        assert_eq!((sheets, target.as_str()), (names(&["Layout2", "Sheet 3"]), "Layout2"));
+        let (mut sheets, mut target) = (names(&["Gone"]), "Gone".to_string());
+        assert!(sync_sheets(&mut sheets, &mut target, &t, "Model"));
+        assert_eq!((sheets, target.as_str()), (names(&["Model"]), "Model"));
     }
     /// Ticking keeps tab order and leaves at least one sheet.
     #[test]
@@ -2253,7 +2343,7 @@ mod plot_sheets_tests {
     #[test]
     fn several_sheets_plot_with_their_own_page_setups_into_one_pdf() {
         let p = sheets_params(&["Layout1".to_string(), "Layout2".to_string()]);
-        assert_eq!(p, json!({ "layouts": ["Layout1", "Layout2"], "layout": "Layout1", "device": "None" }));
+        assert_eq!(p, json!({ "layouts": ["Layout1", "Layout2"], "device": "None" }));
         // No page overrides: each sheet keeps its paper, orientation, style table and lineweights.
         for k in ["paper", "width", "height", "landscape", "plotStyleTable", "lineweights", "plotTransparency", "fit"] {
             assert!(p.get(k).is_none(), "{k} would apply to every sheet");

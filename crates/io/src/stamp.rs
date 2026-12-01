@@ -38,9 +38,10 @@ pub fn scale_label(paper_per_drawing: f64) -> String {
     if paper_per_drawing >= 1.0 { format!("{}:1", trim(paper_per_drawing)) } else { format!("1:{}", trim(1.0 / paper_per_drawing)) }
 }
 
-/// The stamp with `{layout}`, `{paper}` and `{scale}` filled in for one sheet.
+/// The stamp with `{layout}`, `{paper}` and `{scale}` filled in for one sheet, in one pass (a
+/// layout named `Detail {paper}` is copied as it is), `{{` as a literal brace.
 pub fn fill(text: &str, layout: &str, paper: &str, scale: &str) -> String {
-    text.replace("{layout}", layout).replace("{paper}", paper).replace("{scale}", scale).chars().take(MAX_STAMP).collect()
+    cadcraft_doc::fill_stamp(text, &[("layout", layout), ("paper", paper), ("scale", scale)], true).chars().take(MAX_STAMP).collect()
 }
 
 /// What the stamp draws on a sheet whose printable area starts at `corner` (paper units, `unit_mm`
@@ -73,6 +74,8 @@ pub fn display_list(
         style: STAMP_STYLE.into(),
         halign: Default::default(),
         valign: Default::default(),
+        backwards: false,
+        upside_down: false,
     };
     let e = Entity { handle: Handle(0), common: Common { color: Color::Index(7), ..Common::default() }, kind: EntityKind::Text(t) };
     cadcraft_render::build_entities(d, [&e], opts)
@@ -96,6 +99,8 @@ mod tests {
         assert_eq!(scale_label(1.0 / 66.6667), "1:66.667");
         assert_eq!(scale_label(f64::NAN), "1:1");
         assert_eq!(fill("{layout} · {paper} · {scale}", "Sheet 1", "A3", "1:50"), "Sheet 1 · A3 · 1:50");
+        // A sheet name that looks like a field is copied, not filled (#2171 review).
+        assert_eq!(fill("{layout} · {paper}", "Detail {paper}", "A4", "1:1"), "Detail {paper} · A4");
     }
 
     /// The stamp is drawn just inside the printable area's lower-left corner, about 2 mm high.
@@ -133,5 +138,22 @@ mod tests {
         assert_ne!(png_plain, png_stamped);
         // An empty stamp is no stamp.
         assert_eq!(plot(json!({ "output": "png", "resolution": 100, "stamp": " " })), png_plain);
+    }
+}
+
+#[cfg(test)]
+mod window_stamp_regressions {
+    use super::*;
+    use cadcraft_doc::Space;
+    use serde_json::json;
+
+    #[test]
+    fn a_centered_narrow_window_does_not_erase_the_png_stamp() {
+        let d = Drawing::new_metric();
+        let mut opts = json!({ "output": "png", "resolution": 100, "paper": "A4", "landscape": false, "fit": true, "window": [[0, 0], [1, 100]] });
+        let plain = crate::plotter::plot(&d, &Space::Model, &opts).unwrap();
+        opts["stamp"] = json!("Checked");
+        let stamped = crate::plotter::plot(&d, &Space::Model, &opts).unwrap();
+        assert_ne!(plain, stamped, "the stamp remains visible outside the narrow drawing window");
     }
 }

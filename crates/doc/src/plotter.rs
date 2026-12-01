@@ -64,6 +64,9 @@ pub enum Orientation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevicePaper {
+    /// Native media identifier, retained exactly for system-printer submission.
+    #[serde(skip)]
+    pub native_key: Option<String>,
     pub name: String,
     pub width: f64,
     pub height: f64,
@@ -72,22 +75,28 @@ pub struct DevicePaper {
 
 impl Default for DevicePaper {
     fn default() -> Self {
-        DevicePaper { name: String::new(), width: 210.0, height: 297.0, margins: [0.0; 4] }
+        DevicePaper { native_key: None, name: String::new(), width: 210.0, height: 297.0, margins: [0.0; 4] }
     }
 }
 
 impl DevicePaper {
     /// The paper with hostile values fixed: finite sizes within 1..=[`MAX_PAPER_MM`] mm
     /// (portrait), margins 0..=1000 mm that leave a printable area (else none), a name of at
-    /// most [`MAX_PLOTTER_NAME`] characters.
+    /// most [`MAX_PLOTTER_NAME`] characters. A sheet wider than tall is stored turned 90° and
+    /// its margins turn with it, so the printable area the caller measured against the sheet it
+    /// named is the one the stored portrait paper holds.
     pub fn sanitized(mut self) -> DevicePaper {
         let side = |v: f64| if v.is_finite() { v.clamp(1.0, MAX_PAPER_MM) } else { 1.0 };
         let (w, h) = (side(self.width), side(self.height));
-        self.width = w.min(h);
-        self.height = w.max(h);
         for m in &mut self.margins {
             *m = if m.is_finite() { m.clamp(0.0, 1000.0) } else { 0.0 };
         }
+        if w > h {
+            let [l, b, r, t] = self.margins;
+            self.margins = [b, r, t, l];
+        }
+        self.width = w.min(h);
+        self.height = w.max(h);
         let [l, b, r, t] = self.margins;
         if l + r >= self.width || b + t >= self.height {
             self.margins = [0.0; 4];
@@ -225,6 +234,46 @@ pub fn plotter_file_name(name: &str) -> Option<String> {
     (!base.is_empty()).then(|| format!("{base}{PLOTTER_FILE_EXT}"))
 }
 
+/// Fill the `{name}` fields of a plot stamp in one pass over `template`, so a value is never
+/// filled again: a layout named `Detail {paper}` stays as it is. `{{` stands for a literal `{`;
+/// other text and fields not in `fields` are copied. A stamp is filled in steps (the command
+/// knows the drawing and the device, the plotter each sheet's layout, paper and scale): before
+/// the `last` step a value's braces are doubled and `{{` is kept, so a later step neither fills
+/// a value nor loses a literal brace; the `last` step turns `{{` into `{`.
+pub fn fill_stamp(template: &str, fields: &[(&str, &str)], last: bool) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(after) = rest.strip_prefix("{{") {
+            out.push_str(if last { "{" } else { "{{" });
+            rest = after;
+            continue;
+        }
+        let field = fields.iter().find_map(|(name, value)| {
+            let after = rest.strip_prefix('{')?.strip_prefix(*name)?.strip_prefix('}')?;
+            Some((*value, after))
+        });
+        match field {
+            Some((value, after)) => {
+                if last {
+                    out.push_str(value);
+                } else {
+                    out.push_str(&value.replace('{', "{{"));
+                }
+                rest = after;
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,9 +286,9 @@ mod tests {
             resolution: 1_000_000,
             default_paper: "nope".into(),
             papers: vec![
-                DevicePaper { name: "A3 borderless".into(), width: 420.0, height: 297.0, margins: [0.0; 4] },
+                DevicePaper { native_key: None, name: "A3 borderless".into(), width: 420.0, height: 297.0, margins: [0.0; 4] },
                 DevicePaper { name: "a3-BORDERLESS".into(), ..DevicePaper::default() },
-                DevicePaper { name: String::new(), width: f64::NAN, height: 1e12, margins: [f64::INFINITY, 9e9, -1.0, 5.0] },
+                DevicePaper { native_key: None, name: String::new(), width: f64::NAN, height: 1e12, margins: [f64::INFINITY, 9e9, -1.0, 5.0] },
             ],
             ..PlotterConfig::default()
         };
@@ -253,11 +302,27 @@ mod tests {
         assert_eq!(back.papers[1].margins, [0.0, 1000.0, 0.0, 5.0], "hostile margins clamped");
         let wide = DevicePaper { margins: [150.0, 0.0, 100.0, 0.0], ..DevicePaper::default() }.sanitized();
         assert_eq!(wide.margins, [0.0; 4], "margins wider than the paper are dropped");
+        let turned =
+            DevicePaper { native_key: None, name: "Banner".into(), width: 400.0, height: 200.0, margins: [150.0, 0.0, 150.0, 0.0] }.sanitized();
+        assert_eq!((turned.width, turned.height), (200.0, 400.0), "portrait");
+        assert_eq!(turned.margins, [0.0, 150.0, 0.0, 150.0], "margins turn with the sheet");
         assert!(back.paper("a3 BORDERLESS").is_some());
         assert!(PlotterConfig::from_file_text("{}").is_err());
         assert!(PlotterConfig::from_file_text(r#"{"cadcraftPlotter": 1}"#).is_err(), "needs a name");
         assert!(PlotterConfig::from_file_text(r#"{"cadcraftPlotter": 9, "name": "x"}"#).is_err());
         assert_eq!(plotter_file_name("../a/b:c").as_deref(), Some("___a_b_c.plotter.json"));
         assert_eq!(plotter_file_name("  "), None);
+    }
+
+    /// Stamp fields are filled in one pass: a value that looks like a field is copied as it is,
+    /// through every step, and `{{` is a literal brace (#2171 review).
+    #[test]
+    fn stamp_fields_are_filled_once() {
+        let sheet = |t: &str| fill_stamp(t, &[("layout", "Detail {paper}"), ("paper", "A4"), ("scale", "1:50")], true);
+        assert_eq!(sheet("{layout} · {paper}"), "Detail {paper} · A4");
+        assert_eq!(sheet("{{paper}} {scale} {other} {"), "{paper}} 1:50 {other} {");
+        // The command's step first: a drawing named like a field stays so in the sheet's step.
+        let cmd = fill_stamp("{drawing}, {layout}, {{x}", &[("drawing", "Plan {layout}.dwg")], false);
+        assert_eq!(sheet(&cmd), "Plan {layout}.dwg, Detail {paper}, {x}");
     }
 }

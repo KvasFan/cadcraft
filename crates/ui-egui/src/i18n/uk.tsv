@@ -1359,6 +1359,7 @@
 	Justify	За шириною
 	Text color	Колір тексту
 	Click the ruler to add a tab stop, right-click to remove one	Натисніть на лінійку, щоб додати табуляцію; права кнопка видаляє її
+	Who Has	Хто відкрив креслення
 	3 Point	3 точки
 	New UCS	Нова СКК
 	Origin	Початок координат
@@ -1394,6 +1395,12 @@
 	Check for Updates…	Перевірити оновлення…
 	CADCraft is up to date.	Встановлено найновішу версію CADCraft.
 	Could not check for updates.	Не вдалося перевірити оновлення.
+	Edit Reference	Редагування посилання
+	Saving writes {file}	Збереження записує {file}
+	{n} in the working set	{n} у робочому наборі
+	Remove from Working Set	Вилучити з робочого набору
+	Save Changes	Зберегти зміни
+	Discard Changes	Скасувати зміни
 	Save changes to block "{name}"?	Зберегти зміни в блоці «{name}»?
 	Add a drawing file as a block library	Додати файл креслення як бібліотеку блоків
 	Add a folder of drawings or a drawing file to use its blocks.	Додайте теку з кресленнями або файл креслення, щоб використовувати його блоки.
@@ -1461,12 +1468,6 @@
 	ENTER	Клавіша Enter
 	Shortcut Menu: always enabled	Контекстне меню: завжди
 	Shortcut Menu: enabled when command options are present	Контекстне меню: коли команда має параметри
-# Save As dialog: file type, version, binary DXF.
-	Save As (file picker)	Зберегти як (вибір файлу)
-	File type	Тип файлу
-	Save...	Зберегти...
-	Binary DXF	Двійковий DXF
-	An export of the drawing as shown: the drawing keeps its own file.	Експорт креслення як воно показане: креслення зберігає власний файл.
 	Above	Над лінією
 	Angular precision	Точність кутів
 	Angular units	Одиниці кутів
@@ -1522,8 +1523,6 @@
 	Fallback fonts (names separated by commas) are searched for characters a text's own font lacks.	У резервних шрифтах (назви через кому) шукаються символи, яких немає у власному шрифті тексту.
 	The automatic save file location is on Open and Save.	Папка файлів автозбереження — на вкладці «Відкриття та збереження».
 	Unknown setting	Невідоме налаштування
-	Check for updates when CADCraft starts	Перевіряти оновлення під час запуску CADCraft
-	Turned off, CADCraft never offers an update on its own; Help ▸ Check for Updates… still looks.	Якщо вимкнено, CADCraft ніколи сам не пропонує оновлення; Довідка ▸ Перевірити оновлення… усе одно перевіряє.
 	Limits	Граничні розміри
 	{name} (default)	{name} (типовий)
 	Printer/plotter	Принтер/плотер
@@ -1579,6 +1578,7 @@
 	Off: plot the objects' own colours and lineweights, keeping the table chosen above	Вимкнено: друкувати власні кольори й ваги ліній об'єктів, зберігши вибрану вище таблицю
 	Plot stamp on	Штамп друку
 	A line at the sheet's lower-left corner: drawing, layout, date and time (UTC), device, paper and scale	Рядок у лівому нижньому куті аркуша: креслення, аркуш, дата й час (UTC), пристрій, папір і масштаб
+	SVG plots have no plot stamp; choose a PDF or PNG device	SVG-друк не має штампа друку; виберіть пристрій PDF або PNG
 	Save changes to layout	Зберегти зміни в аркуші
 	OK also saves these settings in the layout's page setup	«Гаразд» також зберігає ці налаштування в параметрах аркуша
 	Drawing orientation	Орієнтація креслення
@@ -1593,6 +1593,14 @@
 	Plotted {what} ({bytes} bytes; there is no file dialog here)	{what} надруковано ({bytes} байт; тут немає вікна вибору файлу)
 	landscape	альбомна
 	portrait	книжкова
+	Check for updates when CADCraft starts	Перевіряти оновлення під час запуску CADCraft
+	Turned off, CADCraft never offers an update on its own; Help ▸ Check for Updates… still looks.	Якщо вимкнено, CADCraft ніколи сам не пропонує оновлення; Довідка ▸ Перевірити оновлення… усе одно перевіряє.
+# Save As dialog: file type, version, binary DXF.
+	Save As (file picker)	Зберегти як (вибір файлу)
+	File type	Тип файлу
+	Save...	Зберегти...
+	Binary DXF	Двійковий DXF
+	An export of the drawing as shown: the drawing keeps its own file.	Експорт креслення як воно показане: креслення зберігає власний файл.
 
 # ArtCraft feature naming
 	Additional Tools	Додаткові інструменти
@@ -1768,3 +1776,8 @@
 	Alt prefix and suffix	Префікс і суфікс альтернативних одиниць
 	Alt zero suppression	Приховування нулів альтернативних одиниць
 	Tolerance zero suppression	Приховування нулів допусків
+	Sheet {w} × {h} mm, unprintable margins left {l}, bottom {b}, right {r}, top {t} mm	Аркуш {w} × {h} мм, поля без друку: ліве {l}, нижнє {b}, праве {r}, верхнє {t} мм
+	Edit Attributes	Редагування атрибутів
+	Block name:	Ім’я блока:
+	Tag: {tag}	Мітка: {tag}
+	Values typed at the command line work too	Значення, введені в командному рядку, теж приймаються

@@ -23,6 +23,12 @@ pub const MAX_PNG_PIXELS: f64 = 40.0e6;
 /// `svg`. `margins: [l, b, r, t]` (mm) bound the printable area of this plot (model space or a
 /// layout).
 pub fn plot(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
+    plot_noted(d, space, opts).map(|(bytes, _)| bytes)
+}
+
+/// [`plot`], also returning what the plot draws short of the drawing because of a render limit,
+/// one note each ([`crate::undashed_note`]).
+pub fn plot_noted(d: &Drawing, space: &Space, opts: &Value) -> Result<(Vec<u8>, Vec<String>)> {
     pdf::validate_plot_offset_json(opts)?;
     if matches!(space, Space::Model)
         && opts.get("output").and_then(Value::as_str).is_some_and(|output| output.eq_ignore_ascii_case("svg"))
@@ -35,7 +41,7 @@ pub fn plot(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     let d = match (space, margins) {
         (Space::Paper(n), Some(m)) => {
             let mut c = d.clone();
-            if let Some(l) = c.layouts.iter_mut().find(|l| l.name.eq_ignore_ascii_case(n)) {
+            if let Some(l) = c.layouts.by_name_mut(n) {
                 l.page.margins_mm = m;
             }
             with_margins = c;
@@ -43,12 +49,13 @@ pub fn plot(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
         }
         _ => d,
     };
-    match opts.get("output").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
-        None | Some("pdf") => pdf::plot(d, space, opts),
-        Some("png") => png(d, space, opts),
-        Some("svg") => svg(d, space, opts),
-        Some(other) => Err(IoError::Unsupported(other.to_string())),
-    }
+    let (bytes, undashed) = match opts.get("output").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("pdf") => pdf::plot_noted(d, space, opts)?,
+        Some("png") => png(d, space, opts)?,
+        Some("svg") => svg(d, space, opts)?,
+        Some(other) => return Err(IoError::Unsupported(other.to_string())),
+    };
+    Ok((bytes, crate::undashed_note(undashed).into_iter().collect()))
 }
 
 /// The sheet a plot draws on (a model-space plot's printable area inside the device margins).
@@ -82,8 +89,9 @@ fn crop(opts: &Value) -> Result<Option<[f64; 4]>> {
     }
 }
 
-/// A raster plot: the sheet at the asked resolution (capped in pixels), cropped when asked, with the stamp.
-fn png(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
+/// A raster plot: the sheet at the asked resolution (capped in pixels), cropped when asked, with
+/// the stamp; and the dashed runs it drew continuous because of a dash limit.
+fn png(d: &Drawing, space: &Space, opts: &Value) -> Result<(Vec<u8>, usize)> {
     let o = pdf::with_saved_setup(d, space, &PdfOptions::from_json(opts));
     let (sheet, page) = sheet(d, space, &o)?;
     let crop = crop(opts)?;
@@ -139,11 +147,6 @@ fn png(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     } else {
         (Vec2::ZERO, Vec2::ZERO)
     };
-    if let Some(text) = &o.stamp {
-        let text = crate::stamp::fill(text, space.tab_name(), &page.paper, &crate::stamp::scale_label(s));
-        let to_world = |p: Vec2| (p - to) / s + from;
-        list.append(crate::stamp::display_list(d, &text, sheet.printable.min, sheet.unit_mm, to_world, 1.0 / s, &ropts));
-    }
     // The world point at the image centre, mapped through the same paper origin as PDF.
     let center = from + (half - to) / s;
     let view = raster::View { center, scale: k * s, width, height };
@@ -167,15 +170,28 @@ fn png(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
             raster::blank_outside_pixels(&mut pm, (f64::from(x0), f64::from(y0)), (f64::from(x1), f64::from(y1)));
         }
     }
-    raster::encode_png(&pm).ok_or_else(|| IoError::Format("render failed".into()))
+    if let Some(text) = &o.stamp {
+        let text = crate::stamp::fill(text, space.tab_name(), &page.paper, &crate::stamp::scale_label(s));
+        let to_world = |p: Vec2| (p - to) / s + from;
+        let stamp = crate::stamp::display_list(d, &text, sheet.printable.min, sheet.unit_mm, to_world, 1.0 / s, &ropts);
+        // Only the stamp is cut to the printable area: marks the sheet already has in its
+        // margins (a layout not placed keeps them, as in PDF) stay.
+        let (x0, y1) = view.to_screen(to_world(sheet.printable.min));
+        let (x1, y0) = view.to_screen(to_world(sheet.printable.max));
+        raster::render_within(&stamp, &view, &ro, &mut pm, (x0, y0), (x1, y1)).ok_or_else(|| IoError::Format("render failed".into()))?;
+    }
+    let png = raster::encode_png(&pm).ok_or_else(|| IoError::Format("render failed".into()))?;
+    Ok((png, list.undashed))
 }
 
-fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
+/// The SVG plot and the dashed runs it drew continuous because of a dash limit.
+fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<(Vec<u8>, usize)> {
     let o = PdfOptions::from_json(opts);
     let Space::Model = space else {
         let (sheet, page) = sheet(d, space, &o)?;
         let transparency = o.plot_transparency.unwrap_or(page.plot_transparency);
-        return Ok(crate::svg::export_window_with(d, space, Some(sheet.bounds()), transparency).into_bytes());
+        let (svg, undashed) = crate::svg::export_noted(d, space, Some(sheet.bounds()), transparency);
+        return Ok((svg.into_bytes(), undashed));
     };
     // Model space as plotted: the plot style table, lineweights, and the table's ends, joins and
     // fills at the scale that fits the window (or the extents) on the device's paper.
@@ -195,7 +211,7 @@ fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
         list.retain_within(&pdf::window_margin(&w, s, sheet.unit_mm));
     }
     cadcraft_render::pen::apply(&mut list, s * sheet.unit_mm);
-    Ok(crate::svg::export_list(&list, window).into_bytes())
+    Ok((crate::svg::export_list(&list, window).into_bytes(), list.undashed))
 }
 
 #[cfg(test)]
@@ -254,6 +270,39 @@ mod tests {
         l_crop["crop"] = json!([0.0, 0.5, 0.5, 1.0]);
         let l_part = decode(&plot(&d, &layout, &l_crop).unwrap());
         assert_eq!((l_part.width(), l_part.height()), (l_full.width() / 2, l_full.height() / 2));
+    }
+
+    /// The plot stamp is cut to the printable area on its own: a layout's marks in the sheet
+    /// margins (kept when the layout is not placed) stay where a stamp is drawn (#2171 review).
+    #[test]
+    fn the_stamp_keeps_a_layouts_marks_in_the_margins() {
+        let mut d = Drawing::new_metric();
+        let layout = Space::Paper(d.layouts[0].name.clone());
+        let line = |a: Vec3, b: Vec3| EntityKind::Line(Line { a, b });
+        d.add(&layout, Common::default(), line(Vec3::new(-500.0, 30.0, 0.0), Vec3::new(500.0, 30.0, 0.0))).unwrap();
+        d.add(&layout, Common::default(), line(Vec3::new(30.0, -500.0, 0.0), Vec3::new(30.0, 500.0, 0.0))).unwrap();
+        // 5 pixels per mm on a 200 x 100 mm sheet with 20 mm margins: the printable area is
+        // pixels 100..900 across and 100..400 down.
+        let opts =
+            json!({"output": "png", "resolution": 127, "width": 100, "height": 200, "landscape": true, "margins": [20, 20, 20, 20], "fit": false});
+        let plain = decode(&plot(&d, &layout, &opts).unwrap());
+        let mut with_stamp = opts.clone();
+        with_stamp["stamp"] = json!("STAMP {layout}");
+        let stamped = decode(&plot(&d, &layout, &with_stamp).unwrap());
+        assert_eq!((plain.width(), plain.height()), (1000, 500));
+        let (mut margin_ink, mut changed) = (0, 0);
+        for y in 0..plain.height() {
+            for x in 0..plain.width() {
+                let (a, b) = (plain.pixel(x, y).unwrap(), stamped.pixel(x, y).unwrap());
+                changed += usize::from(a != b);
+                if !(98..902).contains(&x) || !(98..402).contains(&y) {
+                    assert_eq!(a, b, "pixel {x},{y} in the margin");
+                    margin_ink += usize::from(a.red() < 128);
+                }
+            }
+        }
+        assert!(margin_ink > 0, "the layout draws in the margins");
+        assert!(changed > 0, "the stamp is drawn");
     }
 
     /// Bad crops are errors; no crop, or the whole sheet, is fine.

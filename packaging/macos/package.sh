@@ -2,6 +2,7 @@
 # Build, sign and (optionally) notarize the macOS release artifacts:
 #
 #   $DIST/cadcraft-<version>-macos-<arch>.dmg          CADCraft.app on a drag-to-Applications DMG
+#   $DIST/cadcraft-<version>-macos-<arch>-portable.zip CADCraft.app alone: unzip anywhere and run it
 #   $DIST/cadcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
@@ -42,6 +43,7 @@ WORK="$CARGO_TARGET_DIR/macos-package"
 APP="$WORK/CADCraft.app"
 DMG="$DIST/cadcraft-$VERSION-macos-$ARCH.dmg"
 CLI_ZIP="$DIST/cadcraft-cli-$VERSION-macos-$ARCH.zip"
+PORTABLE_ZIP="$DIST/cadcraft-$VERSION-macos-$ARCH-portable.zip"
 
 NOTARIZE=0
 if [[ "$IDENTITY" = "-" ]]; then
@@ -118,8 +120,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/cadcraft" "$APP/Contents/MacOS/CADCraft"
 cp "$ROOT/assets/app-icon/cadcraft.icns" "$APP/Contents/Resources/CADCraft.icns"
-# Bundled dependency font notices are installed before the app is signed.
-cp "$ROOT/NOTICE" "$ROOT/ATTRIBUTION.md" "$APP/Contents/Resources/"
+# The licences and the bundled dependency font notices are installed before the app is signed.
+cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/NOTICE" "$ROOT/ATTRIBUTION.md" \
+  "$APP/Contents/Resources/"
 # Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR).
 copy_font_licences "$APP/Contents/Resources"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
@@ -141,6 +144,12 @@ if [[ "$NOTARIZE" = 1 ]]; then
   stapler_retry validate "$APP"
   spctl --assess --type execute -vvv "$APP"
 fi
+
+# ---- portable zip ------------------------------------------------------------------------------
+# The same signed (and stapled) bundle without the disk image: unzip anywhere, no installation.
+echo "==> building $PORTABLE_ZIP"
+rm -f "$PORTABLE_ZIP"
+ditto -c -k --keepParent "$APP" "$PORTABLE_ZIP"
 
 # ---- DMG ---------------------------------------------------------------------------------------
 echo "==> building $DMG"
@@ -183,4 +192,4 @@ if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
 
 "$WORK/bin/cadcraft-cli" --version
 echo "==> done"
-ls -lh "$DMG" "$CLI_ZIP"
+ls -lh "$DMG" "$PORTABLE_ZIP" "$CLI_ZIP"

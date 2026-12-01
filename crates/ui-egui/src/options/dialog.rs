@@ -89,15 +89,19 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
     if !changes.is_empty() {
         let _ = app.run("options", Value::Object(changes));
     }
+    let (mut settings_ok, mut interface_ok) = (true, true);
     if !ui_edits.is_empty() || !edits.is_empty() {
         let error = egui::Id::unique(super::advanced::ERROR);
         let mut failure = None;
         if !ui_edits.is_empty() {
             failure = app.set_ui_state(&ui_edits).err();
+            interface_ok = failure.is_none();
         }
         if !edits.is_empty() {
             // A successful settings edit must not hide a refused interface edit.
-            failure = app.run("options", Value::Object(edits)).err().or(failure);
+            let result = app.run("options", Value::Object(edits));
+            settings_ok = result.is_ok();
+            failure = result.err().or(failure);
         }
         ctx.data_mut(|d| match failure {
             None => d.remove::<String>(error),
@@ -106,6 +110,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
             }
         });
     }
+    super::advanced::finish_apply(ctx, settings_ok, interface_ok);
     if let Some(id) = start {
         app.start(id);
     }
@@ -169,7 +174,7 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
     grid(ui, "options_display", |ui| {
         let theme_caption = ui.label(crate::tl!("Interface theme"));
         let mut theme = app.ui.theme;
-        let theme_combo = craft_ui::ComboBox::from_id_salt("options_theme").selected_text(theme_label(theme)).show_ui(ui, |ui| {
+        let theme_combo = egui::ComboBox::from_id_salt("options_theme").selected_text(theme_label(theme)).show_ui(ui, |ui| {
             for t in ThemePref::ALL {
                 ui.selectable_value(&mut theme, t, theme_label(t));
             }
@@ -182,7 +187,7 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
 
         let animations_caption = ui.label(crate::tl!("Animation effects"));
         let mut animations = app.ui.animations;
-        let animations_combo = craft_ui::ComboBox::from_id_salt("options_animations").selected_text(animations_label(animations)).show_ui(ui, |ui| {
+        let animations_combo = egui::ComboBox::from_id_salt("options_animations").selected_text(animations_label(animations)).show_ui(ui, |ui| {
             for a in AnimationPref::ALL {
                 ui.selectable_value(&mut animations, a, animations_label(a));
             }
@@ -196,7 +201,7 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
         let scale_caption = ui.label(crate::tl!("Interface scale"));
         let scale = app.options.interface_scale;
         let percent = |s: f32| format!("{} %", (s * 100.0).round());
-        let scale_combo = craft_ui::ComboBox::from_id_salt("options_interface_scale").selected_text(percent(scale)).show_ui(ui, |ui| {
+        let scale_combo = egui::ComboBox::from_id_salt("options_interface_scale").selected_text(percent(scale)).show_ui(ui, |ui| {
             for n in [75u16, 100, 125, 150, 175, 200, 250, 300] {
                 let s = f32::from(n) / 100.0;
                 if ui.selectable_label((scale - s).abs() < 1e-4, format!("{n} %")).clicked() && (scale - s).abs() >= 1e-4 {
@@ -282,7 +287,7 @@ fn save_version_row(ui: &mut egui::Ui, app: &CadApp, changes: &mut Map<String, V
     let version_caption = ui.label(crate::tl!("Default save version"));
     let current = crate::SaveVersion::parse(&app.ui.save_version).unwrap_or_default();
     let mut version = current;
-    let version_combo = craft_ui::ComboBox::from_id_salt("options_save_version").selected_text(version.year()).show_ui(ui, |ui| {
+    let version_combo = egui::ComboBox::from_id_salt("options_save_version").selected_text(version.year()).show_ui(ui, |ui| {
         for v in crate::SaveVersion::ALL {
             ui.selectable_value(&mut version, v, v.year());
         }
@@ -487,8 +492,11 @@ fn heading(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.label(RichText::new(text).strong())
 }
 
-/// Visual Effect Settings: the selection area (window and crossing fills) and the objects the
-/// cursor never highlights (PREVIEWFILTER). Changes apply at once, as on the Options tabs.
+/// Visual Effect Settings: how the object under the cursor is highlighted (PREVIEWEFFECT: Dash,
+/// Thicken or Both, as AutoCAD offers it) and how selected objects are (SELECTIONEFFECT: dashed
+/// or redrawn in the selection colour), the selection area (window and crossing fills) and the
+/// objects the cursor never highlights (PREVIEWFILTER). Changes apply at once, as on the Options
+/// tabs.
 fn visual_effects(ctx: &egui::Context, st: &cadcraft_engine::Settings, open: &mut bool, changes: &mut Map<String, Value>) {
     let mut close = false;
     egui::Window::new(crate::tl!("Visual Effect Settings"))
@@ -501,6 +509,23 @@ fn visual_effects(ctx: &egui::Context, st: &cadcraft_engine::Settings, open: &mu
         .show(ctx, |ui| {
             ui.columns(2, |cols| {
                 let [left, right] = cols else { return };
+                heading(left, crate::tl!("Selection Preview Effect"));
+                left.horizontal(|ui| {
+                    for (v, label) in [(0u8, crate::tl!("Dash")), (1, crate::tl!("Thicken")), (2, crate::tl!("Both"))] {
+                        if ui.radio(st.previeweffect == v, label).clicked() {
+                            changes.insert("PREVIEWEFFECT".into(), json!(v));
+                        }
+                    }
+                });
+                heading(left, crate::tl!("Selected Objects Effect"));
+                left.horizontal(|ui| {
+                    for (v, label) in [(0u8, crate::tl!("Dashed")), (1, crate::tl!("Selection color"))] {
+                        if ui.radio(st.selectioneffect == v, label).clicked() {
+                            changes.insert("SELECTIONEFFECT".into(), json!(v));
+                        }
+                    }
+                });
+                left.add_space(6.0);
                 heading(left, crate::tl!("Selection Area Effect"));
                 let mut area = st.selectionarea;
                 if left.checkbox(&mut area, crate::tl!("Indicate selection area")).changed() {
@@ -571,7 +596,7 @@ fn preferences(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>
     grid(ui, "options_preferences", |ui| {
         let language_caption = ui.label(crate::tl!("Interface language"));
         let mut lang = app.ui.interface_language;
-        let language_combo = craft_ui::ComboBox::from_id_salt("options_language").selected_text(lang.name()).show_ui(ui, |ui| {
+        let language_combo = egui::ComboBox::from_id_salt("options_language").selected_text(lang.name()).show_ui(ui, |ui| {
             for p in crate::i18n::Preference::for_picker() {
                 ui.selectable_value(&mut lang, p, p.name());
             }

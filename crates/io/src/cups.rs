@@ -192,14 +192,18 @@ pub fn parse_lpoptions(text: &str) -> Ppd {
         let Some((name, w, h)) = media_size(keyword) else { continue };
         let borderless = keyword.ends_with(".Fullbleed") || keyword.contains(".Borderless");
         let name = if borderless { format!("{name} (borderless)") } else { name };
-        if ppd.papers.iter().any(|p| p.name == name) {
-            continue;
-        }
+        let imageable = (!borderless && w > 2.0 * m && h > 2.0 * m).then_some([m, m, w - m, h - m]);
+        let paper = PpdPaper { keyword: keyword.to_string(), name, width: w, height: h, imageable };
         if default {
             ppd.default_size = keyword.to_string();
         }
-        let imageable = (!borderless && w > 2.0 * m && h > 2.0 * m).then_some([m, m, w - m, h - m]);
-        ppd.papers.push(PpdPaper { keyword: keyword.to_string(), name, width: w, height: h, imageable });
+        // Two keywords with one display name are listed once; the starred one (the queue's
+        // default) wins, so the default keeps its own keyword.
+        match ppd.papers.iter_mut().find(|p| p.name == paper.name) {
+            Some(listed) if default => *listed = paper,
+            Some(_) => {}
+            None => ppd.papers.push(paper),
+        }
     }
     ppd
 }
@@ -223,7 +227,13 @@ pub fn printer_config(name: &str, ppd: &Ppd) -> PlotterConfig {
             let margins = p.imageable.map_or([0.0; 4], |[llx, lly, urx, ury]| {
                 [llx / PT_PER_MM, lly / PT_PER_MM, (p.width - urx) / PT_PER_MM, (p.height - ury) / PT_PER_MM]
             });
-            DevicePaper { name: p.name.clone(), width: p.width / PT_PER_MM, height: p.height / PT_PER_MM, margins }
+            DevicePaper {
+                native_key: Some(p.keyword.clone()),
+                name: p.name.clone(),
+                width: p.width / PT_PER_MM,
+                height: p.height / PT_PER_MM,
+                margins,
+            }
         })
         .collect();
     let default_paper = ppd.papers.iter().find(|p| p.keyword == ppd.default_size).map(|p| p.name.clone()).unwrap_or_default();
@@ -274,10 +284,19 @@ pub fn paper_option(keyword: &str, from_ppd: bool) -> String {
 /// Resolve the requested sheet before spawning `lp`: an absent override would print on the
 /// queue's default paper instead of the paper the preview showed.
 #[cfg_attr(not(all(unix, not(target_arch = "wasm32"))), allow(dead_code))]
-fn required_paper(papers: Option<(Ppd, bool)>, paper: &str) -> Result<String, String> {
+fn required_paper(papers: Option<(Ppd, bool)>, paper: &str, size_mm: (f64, f64)) -> Result<String, String> {
     let (ppd, from_ppd) = papers.ok_or_else(|| "could not read the printer's paper capabilities".to_string())?;
-    let selected =
-        ppd.papers.iter().find(|p| p.name.eq_ignore_ascii_case(paper)).ok_or_else(|| format!("the printer no longer offers paper `{paper}`"))?;
+    let selected = ppd.papers.iter().find(|p| p.keyword == paper).ok_or_else(|| format!("the printer no longer offers paper `{paper}`"))?;
+    let (w, h) = (selected.width / PT_PER_MM, selected.height / PT_PER_MM);
+    if !size_mm.0.is_finite()
+        || !size_mm.1.is_finite()
+        || size_mm.0 <= 0.0
+        || size_mm.1 <= 0.0
+        || (w.min(h) - size_mm.0.min(size_mm.1)).abs() > 0.1
+        || (w.max(h) - size_mm.0.max(size_mm.1)).abs() > 0.1
+    {
+        return Err("the printer paper size changed; refresh the printer and plot again".into());
+    }
     Ok(paper_option(&selected.keyword, from_ppd))
 }
 
@@ -321,6 +340,22 @@ mod system {
     /// Longest `lp` may take to take a job (it carries the whole PDF).
     const LP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// Start a pipe worker, or `None` when the system refuses a thread (the caller then stops
+    /// its command instead of panicking).
+    fn worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<std::thread::JoinHandle<T>> {
+        #[cfg(test)]
+        if tests::REFUSE_THREADS.with(std::cell::Cell::get) {
+            return None;
+        }
+        std::thread::Builder::new().name("cups-pipe".into()).spawn(f).ok()
+    }
+
+    /// Stop a command and reap it, so no zombie is left behind.
+    fn stop(child: &mut std::process::Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// A CUPS command's output in the C locale (its messages untranslated, so they parse), or
     /// `None` when it fails or takes longer than [`CUPS_TIMEOUT`] (then it is stopped).
     fn cups_output(program: &str, args: &[&str]) -> Option<String> {
@@ -334,21 +369,30 @@ mod system {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let stdout = child.stdout.take()?;
+        let Some(stdout) = child.stdout.take() else {
+            stop(&mut child);
+            return None;
+        };
         // Read on a thread, so a full pipe can't keep the command from ending.
-        let reader = std::thread::spawn(move || {
+        let Some(reader) = worker(move || {
             let mut s = String::new();
             let _ = stdout.take(MAX_PPD).read_to_string(&mut s);
             s
-        });
+        }) else {
+            stop(&mut child);
+            return None;
+        };
         let start = std::time::Instant::now();
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return reader.join().ok(),
-                Ok(Some(_)) | Err(_) => return None,
+                Ok(Some(_)) => return None,
+                Err(_) => {
+                    stop(&mut child);
+                    return None;
+                }
                 Ok(None) if start.elapsed() > CUPS_TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop(&mut child);
                     return None;
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -384,11 +428,11 @@ mod system {
 
     /// Send `pdf` to `printer` on the paper called `paper` (a name [`printers`] gave).
     /// Returns the job id.
-    pub fn print(printer: &str, paper: &str, copies: u32, title: &str, pdf: &[u8]) -> Result<String, String> {
+    pub fn print(printer: &str, paper: &str, size_mm: (f64, f64), copies: u32, title: &str, pdf: &[u8]) -> Result<String, String> {
         if !valid_name(printer) {
             return Err(format!("`{printer}` is not a printer name"));
         }
-        let option = super::required_paper(papers(printer), paper)?;
+        let option = super::required_paper(papers(printer), paper, size_mm)?;
         let mut child = Command::new("lp")
             .args(lp_args(printer, Some(&option), copies, title))
             .env("LC_ALL", "C")
@@ -399,12 +443,20 @@ mod system {
             .map_err(|e| format!("lp: {e}"))?;
         // The PDF goes in and the answers come out on threads, and `lp` is stopped when it doesn't
         // finish in time, so a CUPS that stopped answering can't hold PLOT (and the window) up.
-        let writer = child.stdin.take().map(|mut stdin| {
-            let pdf = pdf.to_vec();
-            std::thread::spawn(move || stdin.write_all(&pdf))
-        });
+        let no_thread = |child: &mut std::process::Child| {
+            // Workers already started end when the stopped `lp`'s pipes close.
+            stop(child);
+            "lp: the system could not start a thread for the job".to_string()
+        };
+        let writer = match child.stdin.take() {
+            Some(mut stdin) => {
+                let pdf = pdf.to_vec();
+                Some(worker(move || stdin.write_all(&pdf)).ok_or_else(|| no_thread(&mut child))?)
+            }
+            None => None,
+        };
         let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-            std::thread::spawn(move || {
+            worker(move || {
                 let mut s = String::new();
                 if let Some(p) = pipe {
                     let _ = std::io::Read::read_to_string(&mut std::io::Read::take(p, 64 * 1024), &mut s);
@@ -412,16 +464,18 @@ mod system {
                 s
             })
         };
-        let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-        let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+        let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)).ok_or_else(|| no_thread(&mut child))?;
+        let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)).ok_or_else(|| no_thread(&mut child))?;
         let start = std::time::Instant::now();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Err(e) => return Err(format!("lp: {e}")),
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(format!("lp: {e}"));
+                }
                 Ok(None) if start.elapsed() > LP_TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop(&mut child);
                     return Err(format!("lp did not answer within {} s", LP_TIMEOUT.as_secs()));
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -436,6 +490,29 @@ mod system {
             return Err(if err.is_empty() { format!("lp failed ({status})") } else { err });
         }
         Ok(parse_request_id(&said).unwrap_or_else(|| said.trim().to_string()))
+    }
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        use super::*;
+
+        thread_local! {
+            /// Stands for a system that refuses new threads.
+            pub(super) static REFUSE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// A CUPS command whose pipe reader can't start gives no output (it is stopped and
+        /// reaped) instead of panicking; with threads it reads as usual.
+        #[test]
+        fn a_refused_reader_thread_stops_the_command_without_panicking() {
+            assert_eq!(cups_output("echo", &["lpstat"]).as_deref().map(str::trim), Some("lpstat"));
+            REFUSE_THREADS.with(|r| r.set(true));
+            let start = std::time::Instant::now();
+            let out = cups_output("sleep", &["30"]);
+            REFUSE_THREADS.with(|r| r.set(false));
+            assert_eq!(out, None);
+            assert!(start.elapsed() < CUPS_TIMEOUT, "the command was stopped at once, not waited for: {:?}", start.elapsed());
+        }
     }
 }
 
@@ -560,10 +637,49 @@ mod tests {
 
     #[test]
     fn a_missing_selected_paper_is_not_replaced_by_the_queue_default() {
-        assert!(required_paper(None, "A3").is_err());
+        assert!(required_paper(None, "A3", (297.0, 420.0)).is_err());
         let papers = || parse_lpoptions("PageSize: *A4");
-        assert!(required_paper(Some((papers(), true)), "A3").is_err());
-        assert_eq!(required_paper(Some((papers(), true)), "A4").unwrap(), "PageSize=A4");
-        assert_eq!(required_paper(Some((papers(), false)), "A4").unwrap(), "media=A4");
+        assert!(required_paper(Some((papers(), true)), "A3", (297.0, 420.0)).is_err());
+        assert_eq!(required_paper(Some((papers(), true)), "A4", (210.0, 297.0)).unwrap(), "PageSize=A4");
+        assert_eq!(required_paper(Some((papers(), false)), "A4", (210.0, 297.0)).unwrap(), "media=A4");
+    }
+}
+
+#[cfg(test)]
+mod media_regressions {
+    // Synthetic PPD records authored here; no printer driver files or samples are copied.
+    use super::*;
+
+    #[test]
+    fn a_shortened_display_label_keeps_its_native_media_identifier() {
+        let label = "A long display label ".repeat(8);
+        let text = format!("*PageSize Roll24/{label}: \"\"\n*PaperDimension Roll24: \"1728 2592\"\n");
+        let ppd = parse_ppd(&text);
+        let config = printer_config("Office", &ppd);
+        let paper = &config.papers[0];
+        assert!(paper.name.len() < label.len());
+        assert_eq!(required_paper(Some((ppd, true)), paper.native_key.as_deref().unwrap(), (paper.width, paper.height)).unwrap(), "PageSize=Roll24");
+    }
+
+    #[test]
+    fn changed_media_dimensions_are_refused_before_submission() {
+        let papers = || parse_ppd("*PageSize Roll24/Roll 24 in: \"\"\n*PaperDimension Roll24: \"1728 3456\"\n");
+        assert!(required_paper(Some((papers(), true)), "Roll24", (609.6, 914.4)).is_err());
+        assert!(required_paper(Some((papers(), true)), "Roll24", (609.6, 1219.2)).is_ok());
+        assert!(required_paper(Some((papers(), true)), "removed", (609.6, 1219.2)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod starred_collision_regressions {
+    use super::*;
+
+    #[test]
+    fn the_starred_choice_wins_a_display_name_collision() {
+        let ppd = parse_lpoptions("PageSize/Media Size: na_letter_8.5x11in iso_a4_210x297mm *A4\n");
+        let a4: Vec<&PpdPaper> = ppd.papers.iter().filter(|p| p.name == "A4").collect();
+        assert_eq!(a4.len(), 1, "one entry per display name");
+        assert_eq!(a4[0].keyword, ppd.default_size, "the default keeps its own keyword");
+        assert_eq!(printer_config("Office", &ppd).default_paper, "A4");
     }
 }

@@ -16,12 +16,23 @@ The built-in devices come first:
 
 They offer the standard sizes:
 
-- ISO 216 A0–A6 and B0–B5
+- ISO 216 A0–A6 and B0–B6
+- JIS B4–B6 (JIS P 0138) by explicit name: `B4 (JIS)`/`JIS B4`, `B5 (JIS)`/`JIS B5` and
+  `B6 (JIS)`/`JIS B6` (257×364, 182×257 and 128×182 mm). The bare `B4`/`B5`/`B6` stay the ISO
+  sizes (250×353, 176×250 and 125×176 mm)
+- Japanese stationery: Japanese Postcard (はがき, 100×148 mm), Japanese Double Postcard (往復はがき,
+  148×200 mm), Japanese Envelope #3 (長形3号, 120×235 mm), Japanese Envelope Kaku #2 (角形2号,
+  240×332 mm) and 四六判 (127×188 mm)
 - ANSI A–E and Legal
 - ARCH A–E and E1
 
-ISO sheets have 5 mm margins. Inch sheets have quarter-inch (6.35 mm) margins. A page setup
-with the device `None` plots to PDF on the page setup's paper, as before.
+Metric sheets (ISO and JIS) have 5 mm margins, inch sheets have quarter-inch (6.35 mm) margins.
+A page setup with the device `None` plots to PDF on the page setup's paper, as before. Paper names
+resolve case-insensitively and ignore spaces, hyphens and parentheses (`B5 (JIS)`, `b5-jis`,
+`はがき`).
+
+`B4`/`B5` keep meaning the ISO sizes, so a drawing or caller that used them doesn't change; a plot
+that means JIS B4/B5 says `B4 (JIS)`/`B5 (JIS)`. A drawing keeps the sheet size it stored.
 
 The computer's printers come next, listed in the background (a dialog never waits for them):
 
@@ -39,7 +50,10 @@ The default printer says "(default)" in the device lists. `plottermanager {actio
 old. `plot {device: <printer>, copies?, path?}` prints; with `path` ("Plot to file") the PDF is
 written there first, and nothing prints when it can't be. `plot {stamp: true | text}` stamps a
 line at the printable area's lower-left corner (`{drawing}`, `{layout}`, `{device}`, `{paper}`
-and `{scale}` are filled in; PDF and PNG plots, not SVG).
+and `{scale}` are filled in, once each: a name holding `{paper}` stays as it is; `{{` is a
+literal `{`; PDF and PNG plots, not SVG). `plot {layouts: [a, b, …]}` without `device` writes one
+PDF of those sheets, each with its own page setup, even when the layout shown prints on a
+system printer; a single `layouts` entry plots like `layout` with that layout's device and paper.
 
 User devices are files in our own format, kept in the `plotters` folder of the CADCraft
 settings directory:

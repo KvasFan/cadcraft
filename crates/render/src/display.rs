@@ -107,11 +107,19 @@ pub struct DisplayList {
     pub sheet: Option<Sheet>,
     /// Block contents expanded while building (see [`MAX_BLOCK_EXPANSION`]).
     pub expanded: usize,
-    /// The block-expansion budget or the point budget ([`crate::MAX_DISPLAY_POINTS`]) was spent:
-    /// block contents or objects past it are not in the list. The screen,
-    /// plots and exports draw what is here; the CLI and the control channel report this, so an
-    /// output that leaves contents out is never silent (#1070).
+    /// The block-expansion budget, the point budget ([`crate::MAX_DISPLAY_POINTS`]) or the
+    /// primitive budget ([`crate::MAX_DISPLAY_PRIMS`]) was spent: block contents or objects past it
+    /// are not in the list; or a dashed run was drawn continuous past a dash limit
+    /// ([`DisplayList::undashed`]); or plot style ends, joins or fill patterns were left out past
+    /// the point budget ([`pen::apply`]). The screen,
+    /// plots and exports draw what is here; the control channel and the MCP render report this,
+    /// so an output that leaves contents out is never silent (#1070).
     pub truncated: bool,
+    /// Dashed runs drawn continuous because of a dash limit: one run repeating its pattern past
+    /// [`crate::MAX_RUN_DASH_ELEMENTS`], or the build past [`crate::MAX_DASH_ELEMENTS`] (#1069). Runs drawn
+    /// continuous by rule (shorter than one period, a pattern under two pixels or, on screen, past
+    /// 50,000 periods) are not counted.
+    pub undashed: usize,
     /// Plot style end, join and fill style per primitive (parallel to `prims`; missing entries
     /// are "use object"), turned into geometry by [`pen::apply`].
     pub pens: Vec<Pen>,
@@ -243,6 +251,7 @@ impl DisplayList {
 pub(crate) fn append(dst: &mut DisplayList, src: DisplayList) {
     let (verts, tris, prims) = (dst.verts.len() as u32, dst.tris.len() as u32, dst.prims.len() as u32);
     let images = dst.images.len() as u32;
+    let src_prims = src.prims.len();
     // Pens are parallel to the primitives, with missing entries meaning "use object".
     if !src.pens.is_empty() {
         dst.pens.resize(dst.prims.len(), Pen::default());
@@ -257,7 +266,13 @@ pub(crate) fn append(dst: &mut DisplayList, src: DisplayList) {
     dst.images.extend(src.images);
     dst.verts.extend(src.verts);
     dst.tris.extend(src.tris);
-    dst.prim_layers.extend(src.prim_layers);
+    // Layers are parallel to the primitives too: when either list has them, a primitive without
+    // one gets NO_LAYER, so every later primitive keeps its own layer.
+    if !src.prim_layers.is_empty() || !dst.prim_layers.is_empty() {
+        dst.prim_layers.resize(prims as usize, NO_LAYER);
+        dst.prim_layers.extend(src.prim_layers.into_iter().take(src_prims));
+        dst.prim_layers.resize(prims as usize + src_prims, NO_LAYER);
+    }
     dst.texts.extend(src.texts.into_iter().map(|mut t| {
         if t.prim < PlotText::CLIPPED {
             t.prim += prims;
@@ -268,4 +283,5 @@ pub(crate) fn append(dst: &mut DisplayList, src: DisplayList) {
     dst.bounds = dst.bounds.union(&src.bounds);
     dst.expanded = dst.expanded.saturating_add(src.expanded);
     dst.truncated |= src.truncated;
+    dst.undashed = dst.undashed.saturating_add(src.undashed);
 }
