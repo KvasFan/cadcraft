@@ -5936,6 +5936,8 @@ fn a_definition_past_the_index_budget_matches_its_last_tag() {
     let h = d.add(&Space::Model, Common::default(), EntityKind::Insert(insert)).expect("add");
     assert_eq!(read_attrib_layer(&d, h).as_deref(), Some("LAST"), "entget reads the matching definition");
     assert_eq!(written_attrib_layer(&d).as_deref(), Some("LAST"), "the written ATTRIB keeps the definition's layer");
+}
+
 /// Review of #2171: a model-space window plot to PNG shows a line crossing the window only
 /// inside it, as PDF clips it, not running on to the edges of the sheet.
 #[test]
