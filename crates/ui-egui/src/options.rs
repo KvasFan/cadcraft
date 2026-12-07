@@ -288,7 +288,6 @@ struct UiChanges {
     interface_scale: Option<f32>,
     dim_style: Option<Map<String, Value>>,
     dim_defaults: Option<Map<String, Value>>,
-    qnew_template: Option<String>,
     font_alt: Option<String>,
     font_fallback: Option<String>,
     check_updates_at_start: Option<bool>,
@@ -360,7 +359,12 @@ fn parse_ui(key: &str, v: &Value, c: &mut UiChanges) -> Result<bool, String> {
                 .ok_or_else(|| format!("SAVETIME must be from 0 to {max} minutes"))?;
             c.savetime = Some(n.round() as u32);
         }
-        k if k.eq_ignore_ascii_case("QNEWTEMPLATE") => c.qnew_template = Some(setting_text(key, v)?),
+        // The engine's own setting (OPTIONS keeps it in the profile); checked here as the other
+        // file settings are, then passed on.
+        k if k.eq_ignore_ascii_case("QNEWTEMPLATE") => {
+            setting_text(key, v)?;
+            return Ok(false);
+        }
         k if k.eq_ignore_ascii_case("FONTALT") => c.font_alt = Some(setting_text(key, v)?),
         k if k.eq_ignore_ascii_case("FONTFALLBACK") => c.font_fallback = Some(setting_text(key, v)?),
         k if k.eq_ignore_ascii_case("SAVEFILEPATH") => {
@@ -408,7 +412,6 @@ fn ui_json(app: &CadApp) -> Map<String, Value> {
     m.insert("timeSensitiveRightClick".into(), json!(o.time_sensitive_right_click));
     m.insert("dimStyle".into(), Value::Object(current_dim_style(app)));
     m.insert("dimDefaults".into(), Value::Object(app.session.dim_defaults.clone()));
-    m.insert("QNEWTEMPLATE".into(), json!(cadcraft_engine::cmd::file::qnew_template()));
     m.insert("FONTALT".into(), json!(cadcraft_fonts::ttf::font_alt()));
     m.insert("FONTFALLBACK".into(), json!(cadcraft_fonts::ttf::fallback_fonts()));
     m.insert("rightClickDuration".into(), json!(o.right_click_hold_ms));
@@ -596,10 +599,10 @@ fn reset_ui(app: &mut CadApp) {
     // leave it in place (#1240).
     app.ui.in_window_menu = !app.native_menus;
     // The Dimensions and Files tabs' settings go back to theirs: no saved dimension defaults
-    // for new drawings, no template, alternate or fallback font.
+    // for new drawings, no alternate or fallback font (the engine's reset clears the template).
     app.session.set_dim_defaults(Map::new());
     let none = || Some(String::new());
-    app.apply_file_settings(&UiChanges { qnew_template: none(), font_alt: none(), font_fallback: none(), ..UiChanges::default() });
+    app.apply_file_settings(&UiChanges { font_alt: none(), font_fallback: none(), ..UiChanges::default() });
     app.ui.system_cursor = app.system_cursor_default;
     app.options = UiOptions::default();
 }
@@ -626,7 +629,6 @@ impl CadApp {
             "rightClickCommand": self.options.right_click_command.as_str(),
             "interfaceScale": self.options.interface_scale,
             "dimDefaults": self.session.dim_defaults,
-            "QNEWTEMPLATE": cadcraft_engine::cmd::file::qnew_template(),
             "FONTALT": cadcraft_fonts::ttf::font_alt(),
             "FONTFALLBACK": cadcraft_fonts::ttf::fallback_fonts(),
             "checkUpdatesAtStart": self.options.check_updates_at_start,
@@ -643,6 +645,11 @@ impl CadApp {
         let Ok(v) = serde_json::from_str::<Value>(json) else { return };
         if let Some(vars) = v.get("sysvars") {
             cadcraft_engine::cmd::options::restore(&mut self.session, vars);
+        }
+        // A profile from before QNEWTEMPLATE was an engine setting kept it at the top level.
+        let in_sysvars = v.get("sysvars").and_then(Value::as_object).is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case("QNEWTEMPLATE")));
+        if !in_sysvars && let Some(t) = v.get("QNEWTEMPLATE").and_then(|t| setting_text("QNEWTEMPLATE", t).ok()) {
+            cadcraft_engine::cmd::options::restore(&mut self.session, &json!({ "QNEWTEMPLATE": t }));
         }
         // The user's aliases (ALIASEDIT) are settings, not drawing data; a malformed section is
         // skipped by the engine without touching the aliases already in use.
@@ -663,7 +670,6 @@ impl CadApp {
             "rightClickCommand",
             "interfaceScale",
             "dimDefaults",
-            "QNEWTEMPLATE",
             "FONTALT",
             "FONTFALLBACK",
             "checkUpdatesAtStart",
@@ -707,9 +713,6 @@ impl CadApp {
     /// The Files tab's settings (process-wide): the default template and the font substitutes. A
     /// font change redraws the text.
     fn apply_file_settings(&mut self, c: &UiChanges) {
-        if let Some(p) = &c.qnew_template {
-            cadcraft_engine::cmd::file::set_qnew_template(p);
-        }
         if let Some(name) = &c.font_alt {
             cadcraft_fonts::ttf::set_font_alt(name);
         }
