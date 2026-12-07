@@ -1730,10 +1730,15 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             ui.horizontal(|ui| {
                 preview = ui.button(crate::tl!("Preview")).on_hover_text(crate::tl!("The sheet as these settings plot it")).clicked();
                 // Model keeps only its plot style table; a layout keeps the whole page setup.
-                let hint = if model { crate::tl!("Remember this plot style table for Model") } else { crate::tl!("Save these settings in the layout's page setup") };
+                let hint = if model {
+                    crate::tl!("Remember this plot style table for Model")
+                } else {
+                    crate::tl!("Save these settings in the layout's page setup")
+                };
                 let apply = ui.add_enabled(st.sheets.len() < 2, egui::Button::new(crate::tl!("Apply to Layout"))).on_hover_text(hint);
                 if apply.clicked() {
-                    let params = if model { json!({ "layout": "Model", "plotStyleTable": style_label(&st.page) }) } else { apply_to_layout_params(&st) };
+                    let params =
+                        if model { json!({ "layout": "Model", "plotStyleTable": style_label(&st.page) }) } else { apply_to_layout_params(&st) };
                     action = Some(("pagesetup", params));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
