@@ -1171,7 +1171,9 @@ fn plot_page(d: &cadcraft_doc::Drawing, target: &str) -> cadcraft_doc::PageSetup
         page.plot_area = "layout".into();
         return page;
     }
-    let mut page = cadcraft_doc::PageSetup { plot_area: "extents".into(), scale_to_fit: true, ..Default::default() };
+    // Model remembers only its plot style table.
+    let plot_style_table = d.model_page.as_ref().map(|m| m.plot_style_table.clone()).unwrap_or_default();
+    let mut page = cadcraft_doc::PageSetup { plot_area: "extents".into(), scale_to_fit: true, plot_style_table, ..Default::default() };
     if cadcraft_render::paper::metric_length_unit(d)
         && let Some(a4) = cadcraft_render::paper_size("A4")
     {
@@ -1727,11 +1729,12 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             ui.separator();
             ui.horizontal(|ui| {
                 preview = ui.button(crate::tl!("Preview")).on_hover_text(crate::tl!("The sheet as these settings plot it")).clicked();
-                let apply = ui
-                    .add_enabled(!model && st.sheets.len() < 2, egui::Button::new(crate::tl!("Apply to Layout")))
-                    .on_hover_text(crate::tl!("Save these settings in the layout's page setup"));
+                // Model keeps only its plot style table; a layout keeps the whole page setup.
+                let hint = if model { crate::tl!("Remember this plot style table for Model") } else { crate::tl!("Save these settings in the layout's page setup") };
+                let apply = ui.add_enabled(st.sheets.len() < 2, egui::Button::new(crate::tl!("Apply to Layout"))).on_hover_text(hint);
                 if apply.clicked() {
-                    action = Some(("pagesetup", apply_to_layout_params(&st)));
+                    let params = if model { json!({ "layout": "Model", "plotStyleTable": style_label(&st.page) }) } else { apply_to_layout_params(&st) };
+                    action = Some(("pagesetup", params));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.button(crate::tl!("Cancel")).clicked();
