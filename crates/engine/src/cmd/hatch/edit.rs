@@ -2,6 +2,8 @@
 //! associativity (unlink, or link to boundary objects), separate hatches and recreated
 //! boundaries of existing hatches.
 
+use std::collections::HashSet;
+
 use cadcraft_color::Color;
 use cadcraft_doc::{Drawing, EntityKind, Gradient, Handle, Hatch, HatchLoop, entity_bounds};
 use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, point_in_polygon};
@@ -9,8 +11,8 @@ use serde_json::{Value, json};
 
 use super::assoc::{detach, same_shape};
 use super::{
-    GRADIENT_NAMES, ORIGIN_KW, OriginMode, closed_loop, dedup_loops, gradient_name, island_style, joined_vertices, loops_at, loops_from_handles,
-    same_joined,
+    GRADIENT_NAMES, ORIGIN_KW, OriginMode, boundary_loops, boundary_object, closed_loop, dedup_loops, gradient_name, island_style, joined_vertices,
+    loops_at, same_joined,
 };
 use crate::cmd::helpers::lwpoly;
 use crate::cmd::{bad, bool_or, point_param, points_param, size_param, str_param, targets};
@@ -21,6 +23,9 @@ const MAX_EDITED: usize = 10_000;
 /// Upper bound on loops looked up when linking hatches to boundary objects in one call (each
 /// lookup scans the hatch's space), and on the loops of a hatch split into separate hatches.
 const MAX_LOOPS: usize = 2000;
+/// Most open curves interactive add Object collects before they close a boundary (closed objects
+/// are not counted).
+const MAX_ADDED_OPEN: usize = super::MAX_OPEN_CURVES;
 
 fn hatches(s: &Session, p: &Value) -> Result<Vec<Handle>> {
     let hs = targets(s, p)?;
@@ -348,7 +353,7 @@ fn check_numbers(p: &Value) -> Result<()> {
 /// partially changed drawing. Loop numbers refer to the hatch before this request.
 fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchLoop>, Vec<usize>)> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    if !["addPoints", "addBoundary", "removeLoops"].into_iter().any(given) {
+    if !["addPoints", "addCorners", "addBoundary", "removeLoops"].into_iter().any(given) {
         return Ok((Vec::new(), Vec::new()));
     }
     if hs.len() != 1 {
@@ -373,6 +378,17 @@ fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchL
             }
         }
     }
+    if given("addCorners") {
+        if s.doc()?.space_of(hs[0]) != Some(s.space()) {
+            return Err(bad("hatchedit", "open the hatch's space before adding corners"));
+        }
+        for c in super::corners_param("hatchedit", p, "addCorners")? {
+            added.extend(super::corner_loops(s, &c)?);
+            if added.len() > MAX_LOOPS {
+                return Err(bad("hatchedit", format!("at most {MAX_LOOPS} added loops")));
+            }
+        }
+    }
     if given("addBoundary") {
         let raw =
             p.get("addBoundary").and_then(Value::as_array).ok_or_else(|| bad("hatchedit", "`addBoundary` is an array of closed object handles"))?;
@@ -385,14 +401,20 @@ fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchL
         for value in raw {
             let h = value.as_str().and_then(Handle::parse_hex).ok_or_else(|| bad("hatchedit", "invalid `addBoundary` handle"))?;
             let e = d.entity(h).ok_or_else(|| bad("hatchedit", format!("boundary object {} not found", h.hex())))?;
-            if d.space_of(h) != space || closed_loop(d, e).is_none() {
-                return Err(bad("hatchedit", format!("boundary object {} must be closed and in the hatch's space", h.hex())));
+            if d.space_of(h) != space || !boundary_object(d, e) {
+                return Err(bad(
+                    "hatchedit",
+                    format!("boundary object {} must be closed, or a curve of a closed boundary, and in the hatch's space", h.hex()),
+                ));
             }
             handles.push(h);
         }
-        if !handles.is_empty() {
-            added.extend(loops_from_handles(s, &handles)?);
+        // An open curve must close a boundary with the others given, not be dropped silently.
+        let (loops, used) = boundary_loops(d, &handles)?;
+        if let Some(h) = handles.iter().find(|h| !used.contains(h)) {
+            return Err(bad("hatchedit", format!("boundary object {} closes no boundary with the others given", h.hex())));
         }
+        added.extend(loops);
     }
     let mut removed = Vec::new();
     if given("removeLoops") {
@@ -612,6 +634,9 @@ pub(crate) struct HatchEditM {
     ask: Ask,
     /// Properties typed so far (pattern, scale, angle in degrees).
     props: serde_json::Map<String, Value>,
+    /// Objects picked at "add Object" that don't close a boundary yet: the LINEs of a figure,
+    /// picked one at a time, are added together once they close it.
+    added: Vec<Handle>,
 }
 
 impl HatchEditM {
@@ -620,7 +645,7 @@ impl HatchEditM {
             .try_doc()
             .map(|d| s.selection().into_iter().filter(|h| matches!(d.entity(*h).map(|e| &e.kind), Some(EntityKind::Hatch(_)))).collect())
             .unwrap_or_default();
-        HatchEditM { hatches, ask: Ask::Option, props: serde_json::Map::new() }
+        HatchEditM { hatches, ask: Ask::Option, props: serde_json::Map::new(), added: Vec::new() }
     }
     fn first(&self, s: &Session) -> Option<Hatch> {
         let d = s.try_doc()?;
@@ -720,7 +745,51 @@ impl Interactive for HatchEditM {
                 Ok(Step::Continue)
             }
             (Ask::AddPoint, Input::Point(p)) => self.apply(s, json!({ "addPoints": [[p.x, p.y]] })),
-            (Ask::AddObject, Input::Pick(hs)) => self.apply(s, json!({ "addBoundary": hs.iter().map(|h| h.hex()).collect::<Vec<_>>() })),
+            (Ask::AddObject, Input::Pick(hs)) => {
+                let (used, left_out) = {
+                    let d = s.doc()?;
+                    let mut have: HashSet<Handle> = self.added.iter().copied().collect();
+                    let mut open = self.added.iter().filter(|h| d.entity(**h).is_some_and(|e| closed_loop(d, e).is_none())).count();
+                    let mut left_out = 0;
+                    for h in hs {
+                        let Some(e) = d.entity(h).filter(|e| !have.contains(&h) && boundary_object(d, e)) else { continue };
+                        let is_open = closed_loop(d, e).is_none();
+                        if !is_open || open < MAX_ADDED_OPEN {
+                            open += usize::from(is_open);
+                            have.insert(h);
+                            self.added.push(h);
+                        } else {
+                            left_out += 1;
+                        }
+                    }
+                    (boundary_loops(d, &self.added)?.1, left_out)
+                };
+                if left_out > 0 {
+                    s.echo(format!("At most {MAX_ADDED_OPEN} open curves trace boundaries together; {left_out} more are left out."));
+                }
+                // Added once every object picked so far is part of a boundary.
+                if !self.added.is_empty() && self.added.iter().all(|h| used.contains(h)) {
+                    let hs: Vec<String> = std::mem::take(&mut self.added).iter().map(|h| h.hex()).collect();
+                    return self.apply(s, json!({ "addBoundary": hs }));
+                }
+                s.echo(if self.added.is_empty() {
+                    "No closed boundary objects selected.".to_string()
+                } else {
+                    format!("{} found; they close no boundary yet", self.added.len())
+                });
+                Ok(Step::Continue)
+            }
+            (Ask::AddObject, Input::Enter) if !self.added.is_empty() => {
+                // Enter adds the boundaries closed so far and leaves out the other objects.
+                let used = boundary_loops(s.doc()?, &self.added)?.1;
+                let hs: Vec<String> = self.added.iter().filter(|h| used.contains(h)).map(|h| h.hex()).collect();
+                if hs.is_empty() {
+                    s.echo("The selected objects close no boundary.");
+                    return Ok(Step::Done);
+                }
+                s.echo(format!("{} selected object(s) close no boundary and are left out", self.added.len() - hs.len()));
+                self.apply(s, json!({ "addBoundary": hs }))
+            }
             (Ask::AddPoint | Ask::AddObject, Input::Enter) => Ok(Step::Done),
             (Ask::AddPoint | Ask::AddObject, _) => Ok(Step::Continue),
             (Ask::Remove, _) => {
