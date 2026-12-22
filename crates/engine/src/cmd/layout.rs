@@ -22,6 +22,7 @@ pub(crate) use plotstyle::keep_used_folder_copies;
 mod prompts;
 mod viewports;
 
+/// The layout, page setup, viewport and plot commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("layout", "Layout", run_layout)
@@ -99,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["File", "Print..."])
             .key("Cmd+P")
             .alias(&["print"])
-            .params("{path? (else returns base64 `data`), layout?: current|\"Model\", device?: \"CADCraft PDF\"|\"CADCraft PNG\"|\"CADCraft SVG\" | a plotter from PLOTTERMANAGER | a system printer (named here and with no `path`: then printed, `copies`?: 1..999, one sheet, and the reply is the `job`; a layout's printer, or a `path`, writes the PDF) | \"None\" (default: a layout's page setup device; Model, or \"None\": no device, PDF; a device sets the output format and the papers), paper?: the device's paper (default: a layout keeps its page setup's; Model takes the device's default), width?, height?: a sheet of that size in mm instead of a paper (both, up to 5080), margins?: [left, bottom, right, top] mm on the sheet as it lies, landscape?, fit?: bool, scale?: number | \"1:50\", center?: bool (Model, default true), offset?: [x,y] mm (Model, when center is false; each within ±100000), lineweights?: bool, plotTransparency?: bool (default: the page setup's; PLOTTRANSPARENCYOVERRIDE 0/2 overrides it), plotArea?: extents|display|limits|window (Model) | layout, window?: [[x1,y1],[x2,y2]], background?: white|transparent (SVG only; page background only, opaque entities such as WIPEOUT still paint as before; default white)} (typed or from the menu: the Plot dialog)"),
+            .params("{path? (else returns base64 `data`), layout?: current|\"Model\", device?: \"CADCraft PDF\"|\"CADCraft PNG\"|\"CADCraft SVG\" | a plotter from PLOTTERMANAGER | a system printer (named here and with no `path`: then printed, `copies`?: 1..999, one sheet, and the reply is the `job`; a layout's printer, or a `path`, writes the PDF) | \"None\" (default: a layout's page setup device; Model, or \"None\": no device, PDF; a device sets the output format and the papers), paper?: the device's paper (default: a layout keeps its page setup's; Model takes the device's default), width?, height?: a sheet of that size in mm instead of a paper (both, up to 5080), margins?: [left, bottom, right, top] mm on the sheet as it lies, landscape?, fit?: bool, scale?: number | \"1:50\", center?: bool (Model, default true), offset?: [x,y] mm (Model, when center is false; each within ±100000), lineweights?: bool, plotTransparency?: bool (default: the page setup's; PLOTTRANSPARENCYOVERRIDE 0/2 overrides it), plotStyleTable?, plotWithStyles?: bool (default true; false plots without a table and leaves the table Model remembers), plotArea?: extents|display|limits|window (Model) | layout, window?: [[x1,y1],[x2,y2]], stamp?: true | text (a plot stamp at the printable area's lower-left corner; `{drawing}`, `{layout}`, `{device}`, `{paper}` and `{scale}` are filled in; true: \"{drawing}, {layout}, {device}, {paper}, {scale}\"), background?: white|transparent (SVG only; page background only, opaque entities such as WIPEOUT still paint as before; default white)} (typed or from the menu: the Plot dialog)"),
         CommandSpec::new("-pagesetup", "Page Setup Manager...", run_pagesetup)
             .params("as PAGESETUP (typed: asks the layout, then each page setup option in turn, and stores the answers)")
             .interactive(|_| Ok(Box::new(plot_prompts::PlotM::page_setup()))),
@@ -754,6 +755,7 @@ fn viewport_json(h: Handle, v: &Viewport) -> Value {
 /// VPLAYER's command-line prompts.
 mod vplayer;
 
+/// VIEWPORT.SET: change the scale, centre, lock or frozen layers of the given viewports, or of the active one inside a viewport.
 fn run_viewport_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "viewport.set";
     let d = s.doc()?;
@@ -863,11 +865,15 @@ fn run_pagesetup(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Value::Array(a) => {
             let mut names = Vec::new();
-            for n in a.iter().take(MAX_PLOT_SHEETS + 1) {
+            // Duplicates count once: the limit is on the layouts named, not on the list's length.
+            for n in a {
                 let n = n.as_str().ok_or_else(|| bad(cmd, "`layouts` must be a list of layout names or \"all\""))?;
                 let n = layout_name(cmd, s.doc()?, n)?;
                 if !names.contains(&n) {
                     names.push(n);
+                    if names.len() > MAX_PLOT_SHEETS {
+                        return Err(bad(cmd, format!("at most {MAX_PLOT_SHEETS} layouts can be selected")));
+                    }
                 }
             }
             names
@@ -1120,10 +1126,10 @@ fn run_plot(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let space = match str_param(p, "layout") {
         Some(n) if n.eq_ignore_ascii_case("model") => Space::Model,
         Some(n) => Space::Paper(layout_name(cmd, s.doc()?, n)?),
-        // A PNG or SVG holds one render: a single `layouts` entry names the sheet to draw (the PDF
-        // path resolves `layouts` itself), not whatever space the session happens to show.
+        // A single `layouts` entry names the sheet plotted, whatever the output: its plot area
+        // and window are checked against it, not against whatever space the session shows.
         None => match sheets.as_deref() {
-            Some([only]) if is_image => {
+            Some([only]) => {
                 if only.eq_ignore_ascii_case("model") {
                     Space::Model
                 } else {
@@ -1134,6 +1140,11 @@ fn run_plot(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         },
     };
     let mut opts = if p.is_object() { p.clone() } else { json!({}) };
+    // Without plot styles the plot uses no table, and nothing is remembered from it below.
+    let with_styles = p.get("plotWithStyles").and_then(Value::as_bool) != Some(false);
+    if !with_styles && let Some(o) = opts.as_object_mut() {
+        o.insert("plotStyleTable".into(), json!("None"));
+    }
     if let Some(raw) = p.get("offset") {
         let values = raw
             .as_array()
@@ -1246,25 +1257,32 @@ fn run_plot(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     // one chosen in a page setup does, and Model, which has no page setup dialog of its own,
     // remembers the table it last plotted with. A preview (an image with no file) changes nothing,
     // and so does a plot whose output was refused or failed: this runs only once it is written
-    // or the printer has taken it.
-    if let Some(table) = str_param(p, "plotStyleTable")
-        && (printer.is_some() || str_param(p, "path").is_some() || !is_image)
-    {
-        // Model is the sheet plotted when `layouts` names it alone, whatever tab is showing.
-        let model = match sheets.as_deref() {
-            Some(names) => matches!(names, [only] if only.eq_ignore_ascii_case("model")),
-            None => matches!(space, Space::Model),
-        };
-        // Checked first: `doc_mut` copies the drawing, which records an undo step even for no change.
-        if plotstyle::table_choice_changes(s.doc()?, table, model) {
-            let d = s.doc_mut()?;
-            let changed = if model { plotstyle::set_model_table(d, table) } else { plotstyle::keep_folder_copy(d, table) };
-            if changed {
-                s.touch();
-            }
-        }
+    // or the printer has taken it. Plotted without plot styles, no table is kept.
+    if with_styles && (printer.is_some() || str_param(p, "path").is_some() || !is_image) {
+        keep_plotted_table(s, p, sheets.as_deref(), &space)?;
     }
     Ok(r)
+}
+
+/// A table from the user's plot style folder that a plot used travels with the drawing, as one
+/// chosen in a page setup does, and Model, which has no page setup dialog of its own, remembers
+/// the table it last plotted with.
+fn keep_plotted_table(s: &mut Session, p: &Value, sheets: Option<&[String]>, space: &Space) -> Result<()> {
+    let Some(table) = str_param(p, "plotStyleTable") else { return Ok(()) };
+    // Model is the sheet plotted when `layouts` names it alone, whatever tab is showing.
+    let model = match sheets {
+        Some(names) => matches!(names, [only] if only.eq_ignore_ascii_case("model")),
+        None => matches!(space, Space::Model),
+    };
+    // Checked first: `doc_mut` copies the drawing, which records an undo step even for no change.
+    if plotstyle::table_choice_changes(s.doc()?, table, model) {
+        let d = s.doc_mut()?;
+        let changed = if model { plotstyle::set_model_table(d, table) } else { plotstyle::keep_folder_copy(d, table) };
+        if changed {
+            s.touch();
+        }
+    }
+    Ok(())
 }
 
 /// The model-space rectangle a plot of `plotArea` covers: `extents` (default) plots everything,
