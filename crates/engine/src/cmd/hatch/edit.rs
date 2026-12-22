@@ -353,7 +353,7 @@ fn check_numbers(p: &Value) -> Result<()> {
 /// partially changed drawing. Loop numbers refer to the hatch before this request.
 fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchLoop>, Vec<usize>)> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    if !["addPoints", "addBoundary", "removeLoops"].into_iter().any(given) {
+    if !["addPoints", "addCorners", "addBoundary", "removeLoops"].into_iter().any(given) {
         return Ok((Vec::new(), Vec::new()));
     }
     if hs.len() != 1 {
@@ -373,6 +373,17 @@ fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchL
                 return Err(bad("hatchedit", "`addPoints` must contain finite points"));
             }
             added.extend(loops_at(s, q)?);
+            if added.len() > MAX_LOOPS {
+                return Err(bad("hatchedit", format!("at most {MAX_LOOPS} added loops")));
+            }
+        }
+    }
+    if given("addCorners") {
+        if s.doc()?.space_of(hs[0]) != Some(s.space()) {
+            return Err(bad("hatchedit", "open the hatch's space before adding corners"));
+        }
+        for c in super::corners_param("hatchedit", p, "addCorners")? {
+            added.extend(super::corner_loops(s, &c)?);
             if added.len() > MAX_LOOPS {
                 return Err(bad("hatchedit", format!("at most {MAX_LOOPS} added loops")));
             }

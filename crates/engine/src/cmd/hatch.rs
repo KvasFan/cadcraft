@@ -31,7 +31,7 @@ pub(crate) use assoc::update as refill_associative;
 pub use pick::{HatchPicks, PickMode};
 
 /// HATCH's parameters, for its JSON form and its catalog entry (the same for -HATCH).
-const HATCH_PARAMS: &str = "{points?: [[x,y]] (internal points) and/or handles?: [hex] (closed objects, or curves such as LINEs that close a boundary together), pattern?: \"ANSI31\" (built in, or defined by patternFile | patternText), patternFile?: path to a .pat file | patternText?: its contents (loads the patterns it defines), scale?, angle? (degrees), associative? (HPASSOC), separate? (HPSEPARATE: a hatch per point/object), origin?: [x,y] (HPORIGIN) | originMode?: \"current\"|\"bottomLeft\"|\"bottomRight\"|\"topLeft\"|\"topRight\"|\"center\" (HPORIGINMODE), style?: \"normal\"|\"outer\"|\"ignore\" (HPISLANDDETECTION)} — gaps up to HPGAPTOL close";
+const HATCH_PARAMS: &str = "{points?: [[x,y]] (internal points) and/or handles?: [hex] (closed objects, or curves such as LINEs that close a boundary together) and/or corners?: [[[x,y], …]] (a boundary per polygon of three or more corners: the area of the drawing they outline, else the polygon), pattern?: \"ANSI31\" (built in, or defined by patternFile | patternText), patternFile?: path to a .pat file | patternText?: its contents (loads the patterns it defines), scale?, angle? (degrees), associative? (HPASSOC), separate? (HPSEPARATE: a hatch per point/object), origin?: [x,y] (HPORIGIN) | originMode?: \"current\"|\"bottomLeft\"|\"bottomRight\"|\"topLeft\"|\"topRight\"|\"center\" (HPORIGINMODE), style?: \"normal\"|\"outer\"|\"ignore\" (HPISLANDDETECTION)} — gaps up to HPGAPTOL close";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{handles?}")
             // Typed with nothing selected it asks for objects, as in AutoCAD, rather than converting none.
             .interactive(|_| Ok(Box::new(SelectRun::new("region", "REGION")))),
-        CommandSpec::new("hatchedit", "Hatch Edit", edit::run_hatchedit).menu(&["Modify", "Object", "Hatch..."]).alias(&["he", "-hatchedit"]).params("{handles?, pattern?, scale?, angle?, gradient?: {name?, color1?, color2?, angle? (degrees), centered?} (makes or changes a gradient fill; `pattern` turns it back), associative?: bool (false unlinks; true links each loop to a closed object of the same shape, or to `boundary` objects), boundary?: [hex], addPoints?: [[x,y]], addBoundary?: [hex], removeLoops?: [zero-based index] (geometry edits require one hatch), style?, origin? | originMode?, separate?: true, recreate?: \"polyline\"|\"region\", associate?: bool (link to the recreated boundary)}").interactive(|s| Ok(Box::new(edit::HatchEditM::new(s)))),
+        CommandSpec::new("hatchedit", "Hatch Edit", edit::run_hatchedit).menu(&["Modify", "Object", "Hatch..."]).alias(&["he", "-hatchedit"]).params("{handles?, pattern?, scale?, angle?, gradient?: {name?, color1?, color2?, angle? (degrees), centered?} (makes or changes a gradient fill; `pattern` turns it back), associative?: bool (false unlinks; true links each loop to a closed object of the same shape, or to `boundary` objects), boundary?: [hex], addPoints?: [[x,y]], addCorners?: [[[x,y], …]] (a boundary per polygon of three or more corners), addBoundary?: [hex], removeLoops?: [zero-based index] (geometry edits require one hatch), style?, origin? | originMode?, separate?: true, recreate?: \"polyline\"|\"region\", associate?: bool (link to the recreated boundary)}").interactive(|s| Ok(Box::new(edit::HatchEditM::new(s)))),
         CommandSpec::new("hatchgenerateboundary", "Generate Boundary", edit::run_hatchgenerateboundary)
             .params("{handles?} (a closed polyline around each boundary loop of the hatches, which stay as they are) → handles")
             .interactive(|_| Ok(Box::new(SelectRun::new("hatchgenerateboundary", "HATCHGENERATEBOUNDARY")))),
@@ -889,6 +889,167 @@ pub(crate) fn boundary_loops(d: &Drawing, hs: &[Handle]) -> Result<(Vec<HatchLoo
     Ok((loops, used))
 }
 
+/// How near a pick must be to a curve's vertex to be taken as a boundary corner: about a pick
+/// box at the current view, and at least the drawing's own precision (a snapped pick).
+fn corner_reach(s: &Session, exact: f64) -> f64 {
+    let h = s.state().map(|st| st.view().height).unwrap_or(0.0);
+    if h.is_finite() && h > 0.0 { (h * 0.005).max(exact) } else { exact }
+}
+
+/// The curve vertex at a pick (a figure's corner, picked or snapped to), or `None` for a pick
+/// away from every vertex: a pick there outlines the boundary corner by corner rather than
+/// being an internal point, which a corner never is.
+pub(crate) fn corner_at(s: &Session, p: Vec2) -> Option<Vec2> {
+    let d = s.doc().ok()?;
+    let space = s.space();
+    let ext = d.extents(&space);
+    let reach = corner_reach(s, ((ext.width() + ext.height()) * 1e-9).max(1e-9) * 10.0);
+    let r = Vec2::new(reach, reach);
+    let near = Bounds2::from_points([p - r, p + r]);
+    let tol = outline_tol(ext);
+    let mut best: Option<Vec2> = None;
+    for e in d.space(&space)?.iter() {
+        if !d.is_visible(e) || !entity_bounds(d, e, 0).intersects(&near) {
+            continue;
+        }
+        for v in vertices_of(d, e, tol, ext) {
+            if v.dist(p) <= reach && best.is_none_or(|b| v.dist(p) < b.dist(p)) {
+                best = Some(v);
+            }
+        }
+    }
+    best
+}
+
+/// A curve's own vertices, where a pick is a boundary corner: line ends, polyline vertices, the
+/// ends of an open arc, elliptical arc or spline. The points a curve is flattened at are not
+/// vertices, and a circle has none, so a pick inside a small circle stays an internal point.
+fn vertices_of(d: &Drawing, e: &Entity, tol: f64, ext: Bounds2) -> Vec<Vec2> {
+    match &e.kind {
+        EntityKind::Line(l) => vec![l.a.xy(), l.b.xy()],
+        EntityKind::LwPolyline(p) => p.vertices.iter().map(|v| v.p).collect(),
+        EntityKind::Polyline3d(p) => p.points.iter().map(|q| q.xy()).collect(),
+        _ if island_curve(d, e) => object_polys(d, e, tol, ext).iter().flat_map(|pl| [pl.first(), pl.last()]).flatten().copied().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a closed polygon crosses itself (corners picked out of order make a bow tie). Long
+/// polygons are taken as they are.
+fn crosses_itself(poly: &[Vec2]) -> bool {
+    let n = poly.len();
+    if !(4..=256).contains(&n) {
+        return false;
+    }
+    let side = |a: Vec2, b: Vec2, c: Vec2| (b - a).cross(c - a);
+    let edge = |i: usize| (poly[i], poly[(i + 1) % n]);
+    (0..n).any(|i| {
+        ((i + 2)..n).filter(|&j| (j + 1) % n != i).any(|j| {
+            let ((a, b), (c, e)) = (edge(i), edge(j));
+            side(a, b, c) * side(a, b, e) < 0.0 && side(c, e, a) * side(c, e, b) < 0.0
+        })
+    })
+}
+
+/// Points just inside a polygon's edges, then its interior point: one of them lies in the area
+/// the polygon outlines even when an island covers its middle.
+fn inside_samples(poly: &[Vec2]) -> Vec<Vec2> {
+    let b = Bounds2::from_points(poly.iter().copied());
+    let ccw = cadcraft_geom::shoelace(poly) > 0.0;
+    let mut out = Vec::new();
+    for (a, c) in poly.iter().zip(poly.iter().cycle().skip(1)).take(8) {
+        let d = *c - *a;
+        let len = d.len();
+        if len <= 0.0 {
+            continue;
+        }
+        let step = ((b.width() + b.height()) * 1e-4).min(len * 0.1);
+        let inward = if ccw { Vec2::new(-d.y, d.x) } else { Vec2::new(d.y, -d.x) } * (1.0 / len);
+        let q = a.mid(*c) + inward * step;
+        if point_in_polygon(poly, q) {
+            out.push(q);
+        }
+    }
+    out.extend(cadcraft_geom::region::interior_point(poly));
+    out
+}
+
+/// Whether a loop runs along the polygon `corners` and nowhere else (within `tol`): the same
+/// boundary, not only one of the same extents and area.
+fn same_outline(vertices: &[PolyVertex], corners: &[Vec2], tol: f64) -> bool {
+    let pts = Polyline { vertices: vertices.to_vec(), closed: true }.tessellate(tol);
+    if pts.len().saturating_mul(corners.len()) > 4_000_000 {
+        return false;
+    }
+    let on = |q: Vec2, poly: &[Vec2]| {
+        poly.iter().zip(poly.iter().cycle().skip(1)).any(|(a, b)| cadcraft_geom::Line::new(*a, *b).closest(q).dist(q) <= tol)
+    };
+    corners.iter().all(|c| on(*c, &pts)) && pts.iter().all(|q| on(*q, corners))
+}
+
+/// The boundary through picked corners: the closed area of the drawing they outline, so the
+/// hatch follows its objects (four LINEs, their islands too), or else the polygon itself.
+pub(crate) fn corner_loops(s: &Session, corners: &[Vec2]) -> Result<Vec<HatchLoop>> {
+    if corners.len() < 3 || corners.iter().any(|c| !c.is_finite()) {
+        return Err(EngineError::Other("Pick at least three corners.".into()));
+    }
+    let polygon = |pts: &[Vec2]| pts.iter().map(|q| PolyVertex::new(*q)).collect::<Vec<_>>();
+    let b = Bounds2::from_points(corners.iter().copied());
+    let size = b.width() + b.height();
+    // In pick order, or around their centre (corners picked out of order: a square's opposite
+    // corners first make a bow tie of no area). Collinear corners enclose nothing either way.
+    let c = b.center();
+    let mut around = corners.to_vec();
+    around.sort_by(|a, b| (*a - c).angle().total_cmp(&(*b - c).angle()));
+    let mut orders: Vec<&[Vec2]> =
+        [corners, around.as_slice()].into_iter().filter(|o| cadcraft_geom::shoelace(o).abs() > (size * 1e-9).powi(2)).collect();
+    if orders.is_empty() {
+        return Err(EngineError::Other("The corners enclose no area.".into()));
+    }
+    // A polygon that crosses itself is the last choice.
+    orders.sort_by_key(|o| crosses_itself(o));
+    let tol = (size * 1e-6).max(1e-9);
+    for order in &orders {
+        for q in inside_samples(order) {
+            if let Ok(loops) = loops_at(s, q)
+                && loops.first().is_some_and(|l| l.outer && same_outline(&l.vertices, order, tol))
+            {
+                return Ok(loops);
+            }
+        }
+    }
+    Ok(vec![HatchLoop { vertices: polygon(orders[0]), outer: true, boundary_flags: None, sources: Vec::new() }])
+}
+
+/// Most corner polygons, and corners in one, a JSON call takes.
+const MAX_CORNER_POLYGONS: usize = 1000;
+const MAX_CORNERS: usize = 10_000;
+
+/// `key`: boundaries given by their corners, `[[[x, y], …], …]`.
+pub(crate) fn corners_param(cmd: &str, p: &Value, key: &str) -> Result<Vec<Vec<Vec2>>> {
+    let shape = || bad(cmd, format!("`{key}` is an array of polygons, each an array of three or more finite [x, y] corners"));
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let polys = v.as_array().ok_or_else(shape)?;
+    if polys.len() > MAX_CORNER_POLYGONS {
+        return Err(bad(cmd, format!("at most {MAX_CORNER_POLYGONS} corner polygons")));
+    }
+    polys
+        .iter()
+        .map(|poly| {
+            let pts = poly.as_array().filter(|a| (3..=MAX_CORNERS).contains(&a.len())).ok_or_else(shape)?;
+            pts.iter().map(|q| super::point_value(q).filter(|q| q.is_finite()).ok_or_else(shape)).collect()
+        })
+        .collect()
+}
+
+/// The objects among `hs` that bound a hatch: closed ones, and open curves (LINEs) that close a
+/// boundary together. The Hatch and Gradient dialog takes a selection made before it opened.
+pub fn hatch_boundary_objects(d: &Drawing, hs: &[Handle]) -> Vec<Handle> {
+    let Ok((_, used)) = boundary_loops(d, hs) else { return Vec::new() };
+    let mut seen = HashSet::new();
+    hs.iter().copied().filter(|h| used.contains(h) && seen.insert(*h)).collect()
+}
+
 pub(crate) fn loops_from_handles(s: &Session, hs: &[Handle]) -> Result<Vec<HatchLoop>> {
     let (loops, _) = boundary_loops(s.doc()?, hs)?;
     if loops.is_empty() {
@@ -1018,10 +1179,15 @@ fn make(s: &mut Session, p: &Value, gradient: bool, loaded: &[String]) -> Result
     // Internal points and boundary objects can come together (the dialog's Pick points and
     // Select objects); points alone don't fall back to the selection.
     let pts = points_param(p, "points");
+    let corners = corners_param(cmd, p, "corners")?;
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    let objects = pts.is_none() || given("handles") || given("handle");
+    let objects = (pts.is_none() && corners.is_empty()) || given("handles") || given("handle");
     for q in pts.into_iter().flatten() {
         groups.push(loops_at(s, q)?);
+    }
+    // Boundaries picked corner by corner.
+    for c in &corners {
+        groups.push(corner_loops(s, c)?);
     }
     if objects {
         let hs = targets(s, p)?;
@@ -1032,7 +1198,7 @@ fn make(s: &mut Session, p: &Value, gradient: bool, loaded: &[String]) -> Result
         }
     }
     if groups.iter().all(Vec::is_empty) {
-        return Err(bad("hatch", "give internal `points` or boundary `handles`"));
+        return Err(bad("hatch", "give internal `points`, boundary `handles` or `corners`"));
     }
     let hs = add_hatches(s, &st, groups)?;
     let hex: Vec<String> = hs.iter().map(|h| h.hex()).collect();
@@ -1329,6 +1495,10 @@ struct HatchM {
     open_curves: usize,
     /// The loops of `objects` ([`boundary_loops`]).
     object_loops: Vec<HatchLoop>,
+    /// Corners picked at "Pick internal point" (a figure's vertices), in pick order.
+    corners: Vec<Vec2>,
+    /// The boundary through `corners` once there are three ([`corner_loops`]).
+    corner_loops: Vec<HatchLoop>,
     asking: Option<HatchAsk>,
     /// The pattern was asked by the Pattern option: its scale and angle follow, as at AutoCAD's
     /// -HATCH Properties.
@@ -1349,6 +1519,8 @@ impl HatchM {
             object_set: HashSet::new(),
             open_curves: 0,
             object_loops: Vec::new(),
+            corners: Vec::new(),
+            corner_loops: Vec::new(),
             asking: None,
             properties: false,
             selecting: s.person_input() && s.last_used.hatch_select,
@@ -1388,6 +1560,14 @@ impl HatchM {
     fn finish(&mut self, s: &mut Session) -> Result<Step> {
         let mut groups = std::mem::take(&mut self.loops);
         let object_loops = std::mem::take(&mut self.object_loops);
+        match self.corners.len() {
+            0 => {}
+            1 | 2 => s.echo("Pick at least three corners."),
+            _ => match corner_loops(s, &self.corners) {
+                Ok(l) => groups.push(l),
+                Err(e) => s.echo(e.to_string()),
+            },
+        }
         if self.settings.separate {
             groups.extend(object_loops.into_iter().map(|l| vec![HatchLoop { outer: true, ..l }]));
         } else if !object_loops.is_empty() {
@@ -1537,6 +1717,18 @@ impl Interactive for HatchM {
             self.asking = Some(HatchAsk::Pattern);
             self.properties = true;
             self.selecting = true;
+        } else if s.settings.pickfirst {
+            // Objects selected before HATCH are its boundary (a figure drawn as LINEs included):
+            // Enter hatches them, and more picks add to them.
+            let pre = s.selection();
+            if !pre.is_empty() && self.add_objects(s, &pre)?.0 > 0 {
+                s.remember_selection(&pre);
+                if self.object_loops.is_empty() {
+                    s.echo("The selected objects close no boundary yet.");
+                } else {
+                    s.echo(format!("{} boundary loop(s) from the selected objects. Press Enter to hatch.", self.object_loops.len()));
+                }
+            }
         }
         Ok(Step::Continue)
     }
@@ -1614,6 +1806,14 @@ impl Interactive for HatchM {
         }
         match i {
             Input::Point(p) if !self.selecting => {
+                // A pick on a figure's vertex is a corner: three or more outline the boundary.
+                if let Some(c) = corner_at(s, p) {
+                    self.corners.push(c);
+                    let n = self.corners.len();
+                    self.corner_loops = if n >= 3 { corner_loops(s, &self.corners).unwrap_or_default() } else { Vec::new() };
+                    s.echo(if n < 3 { format!("Corner {n} picked") } else { format!("Corner {n} picked: Enter hatches the area they outline") });
+                    return Ok(Step::Continue);
+                }
                 match loops_at(s, p) {
                     Ok(l) => {
                         s.echo(format!("Analyzing the selected data... {} loop(s)", l.len()));
@@ -1647,6 +1847,8 @@ impl Interactive for HatchM {
                         self.object_set.clear();
                         self.open_curves = 0;
                         self.object_loops.clear();
+                        self.corners.clear();
+                        self.corner_loops.clear();
                     }
                     "Pattern" | "seTtings" => {
                         self.asking = Some(HatchAsk::Pattern);
@@ -1678,10 +1880,10 @@ impl Interactive for HatchM {
         }
     }
     fn preview(&self, _s: &Session, _c: Vec2) -> Vec<EntityKind> {
-        if self.loops.is_empty() && self.object_loops.is_empty() {
+        if self.loops.is_empty() && self.object_loops.is_empty() && self.corner_loops.is_empty() {
             return Vec::new();
         }
-        vec![self.settings.hatch(self.loops.iter().flatten().chain(&self.object_loops).cloned().collect())]
+        vec![self.settings.hatch(self.loops.iter().flatten().chain(&self.object_loops).chain(&self.corner_loops).cloned().collect())]
     }
 }
 
@@ -2444,11 +2646,124 @@ mod tests {
         assert!((hatched_area(&only_hatch(&s).1) - 100.0).abs() < 1e-6);
     }
 
+    /// Objects selected before HATCH starts are its boundary: Enter hatches them at once.
+    #[test]
+    fn objects_selected_before_hatch_are_its_boundary() {
+        let mut s = Session::new();
+        let lines = line_square(&mut s);
+        s.set_selection(lines);
+        s.cmdline("-hatch").unwrap();
+        assert!(s.running.is_some());
+        s.input(Input::Enter).unwrap();
+        assert!((hatched_area(&only_hatch(&s).1) - 100.0).abs() < 1e-6);
+
+        // Without PICKFIRST the selection is not taken.
+        let mut s = Session::new();
+        let lines = line_square(&mut s);
+        s.settings.pickfirst = false;
+        s.set_selection(lines);
+        s.cmdline("-hatch").unwrap();
+        s.input(Input::Enter).unwrap();
+        assert_eq!(hatch_count(&s), 0);
+    }
+
+    /// Picked at "Pick internal point", a figure's four vertices outline its boundary: Enter
+    /// hatches the figure, linked to its LINEs. Three of its corners outline a triangle of it.
+    #[test]
+    fn picking_a_figures_vertices_hatches_the_area_they_outline() {
+        let mut s = Session::new();
+        let lines = line_square(&mut s);
+        s.cmdline("-hatch").unwrap();
+        for c in [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]] {
+            s.input(Input::Point(Vec2::new(c[0], c[1]))).unwrap();
+        }
+        s.input(Input::Enter).unwrap();
+        let (_, h) = only_hatch(&s);
+        assert!((hatched_area(&h) - 100.0).abs() < 1e-6, "{}", hatched_area(&h));
+        let mut sources = h.loops[0].sources.clone();
+        sources.sort_unstable();
+        assert_eq!(sources, lines, "the hatch follows the figure's lines");
+
+        let mut s = Session::new();
+        line_square(&mut s);
+        s.execute("hatch", &json!({ "corners": [[[0, 0], [10, 0], [10, 10]]] })).unwrap();
+        let (_, h) = only_hatch(&s);
+        assert!((hatched_area(&h) - 50.0).abs() < 1e-6, "{}", hatched_area(&h));
+        assert!(s.execute("hatch", &json!({ "corners": [[[0, 0], [10, 0]]] })).is_err(), "two corners outline nothing");
+    }
+
     /// A rectangle drawn as four LINEs from `a` to `b`: their handles.
     fn line_rect(s: &mut Session, a: [f64; 2], b: [f64; 2]) -> Vec<Handle> {
         let before = s.doc().unwrap().model.handles();
         s.execute("line", &json!({ "points": [a, [b[0], a[1]], b, [a[0], b[1]], a] })).unwrap();
         s.doc().unwrap().model.handles().into_iter().filter(|h| !before.contains(h)).collect()
+    }
+
+    /// Review of #3916: a square's corners picked in a crossing order (a bow tie of no area) still
+    /// hatch the square, linked to its lines.
+    #[test]
+    fn corners_picked_out_of_order_hatch_the_figure() {
+        let mut s = Session::new();
+        let lines = line_square(&mut s);
+        s.execute("hatch", &json!({ "corners": [[[0, 0], [10, 10], [10, 0], [0, 10]]] })).unwrap();
+        let (_, h) = only_hatch(&s);
+        assert!((hatched_area(&h) - 100.0).abs() < 1e-6, "{}", hatched_area(&h));
+        let mut sources = h.loops[0].sources.clone();
+        sources.sort_unstable();
+        assert_eq!(sources, lines);
+        assert!(s.execute("hatch", &json!({ "corners": [[[0, 0], [5, 0], [10, 0]]] })).is_err(), "collinear corners enclose nothing");
+    }
+
+    /// Review of #3916: corners outlining a triangle inside a drawn diamond of the same extents
+    /// and area hatch the triangle, not the diamond.
+    #[test]
+    fn corners_keep_their_own_polygon_when_the_drawing_differs() {
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[5, 0], [10, 5], [5, 10], [0, 5], [5, 0]] })).unwrap();
+        s.execute("hatch", &json!({ "corners": [[[0, 0], [10, 0], [10, 10]]] })).unwrap();
+        let (_, h) = only_hatch(&s);
+        assert!(h.loops[0].vertices.iter().any(|v| v.p.near(Vec2::new(0.0, 0.0), 1e-9)), "the triangle, not the diamond: {:?}", h.loops[0].vertices);
+        assert!(h.loops[0].sources.is_empty());
+    }
+
+    /// Review of #3916: the outer corners of a figure with an island hatch the figure with its
+    /// island, linked, though the middle of the corners lies in the island.
+    #[test]
+    fn corners_around_an_island_keep_the_island() {
+        let mut s = Session::new();
+        let outer = line_rect(&mut s, [0.0, 0.0], [10.0, 10.0]);
+        line_rect(&mut s, [4.0, 4.0], [6.0, 6.0]);
+        s.execute("hatch", &json!({ "corners": [[[0, 0], [10, 0], [10, 10], [0, 10]]] })).unwrap();
+        let (_, h) = only_hatch(&s);
+        assert_eq!(h.loops.len(), 2, "outer loop and island");
+        let mut sources = h.loops[0].sources.clone();
+        sources.sort_unstable();
+        assert_eq!(sources, outer);
+    }
+
+    /// Review of #3916: a pick inside a small circle, at a view where the circle is smaller than
+    /// the corner reach, is an internal point (a circle has no vertices).
+    #[test]
+    fn a_pick_inside_a_small_circle_is_an_internal_point() {
+        let mut s = Session::new();
+        s.execute("circle", &json!({ "center": [0, 0], "radius": 1 })).unwrap();
+        s.execute("zoom", &json!({ "mode": "center", "center": [0, 0], "height": 1000 })).unwrap();
+        assert_eq!(corner_at(&s, Vec2::new(0.0, 0.0)), None);
+        assert_eq!(corner_at(&s, Vec2::new(1.0, 0.0)), None, "nor is a point on it");
+    }
+
+    /// Review of #3916: Enter with too few corners says why once, not also that no objects were
+    /// selected.
+    #[test]
+    fn too_few_corners_give_one_reason() {
+        let mut s = Session::new();
+        line_square(&mut s);
+        s.cmdline("-hatch").unwrap();
+        s.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        s.input(Input::Point(Vec2::new(10.0, 0.0))).unwrap();
+        s.input(Input::Enter).unwrap();
+        assert!(s.log.iter().any(|l| l.contains("Pick at least three corners")), "{:?}", s.log);
+        assert!(!s.log.iter().any(|l| l.contains("No closed boundary objects selected")), "{:?}", s.log);
     }
 
     /// Review of #3916: two squares joined by a line are hatched as one outline; tracing their
