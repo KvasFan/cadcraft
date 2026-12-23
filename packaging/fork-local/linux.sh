@@ -7,7 +7,10 @@ HERE=$(dirname "$(realpath "$0")")
 SRC=$(realpath "${SRC:-$HERE/../..}")
 FONTS=$(realpath "${CRAFT_FONTS_DIR:?set CRAFT_FONTS_DIR to a craft-fonts checkout}")
 GITDIR=$(realpath "$(git -C "$SRC" rev-parse --git-common-dir)")
-podman run --rm --network=host \
+# CARGO_BUILD_JOBS, when set, limits the build's parallel jobs (a lighter load on the machine).
+jobs=()
+[ -n "${CARGO_BUILD_JOBS:-}" ] && jobs=(-e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS")
+podman run --rm --network=host "${jobs[@]}" \
   -v "$SRC":"$SRC" -v "$GITDIR":"$GITDIR" -v "$FONTS":/fonts:ro -v "$HERE":/scripts:ro \
   -v "$HOME/.cargo":/cargo -v "$HOME/.rustup":/rustup \
   -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup -e CRAFT_FONTS_DIR=/fonts -e CRAFT_FONTS_REQUIRED=1 \
