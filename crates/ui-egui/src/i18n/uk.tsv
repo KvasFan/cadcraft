@@ -1788,9 +1788,13 @@
 	Scroll tabs left	Прокрутити вкладки ліворуч
 	Scroll tabs right	Прокрутити вкладки праворуч
 	Insert a Drawing File...	Вставити файл креслення...
-	Place a DWG or DXF file in this drawing as a block	Розмістити файл DWG або DXF у цьому кресленні як блок
 	There is no file dialog here: type -INSERT and the drawing's path.	Тут немає діалогу вибору файлу: введіть -INSERT і шлях до креслення.
 	The drawing could not be inserted.	Не вдалося вставити креслення.
 	Pick the insertion point of {name} on the drawing.	Вкажіть на кресленні точку вставки {name}.
 	Drawing File...	Файл креслення...
 	This device has no {own}: the sheet is on {paper}. Tick Fit to paper or choose another paper.	Цей пристрій не має {own}: аркуш на {paper}. Позначте «Вписати в папір» або виберіть інший папір.
+	Place a DWG or DXF file in this drawing as a block, at scale 1 and rotation 0	Розмістити файл DWG або DXF у цьому кресленні як блок, у масштабі 1 і з поворотом 0
+	There is no file system here: a drawing file can't be inserted. Open it and copy what you need instead.	Тут немає файлової системи: файл креслення не можна вставити. Відкрийте його і скопіюйте потрібне.
+	Another command started while the file dialog was open; choose Insert ▸ Drawing File... again.	Поки був відкритий діалог вибору файлу, почалася інша команда; знову виберіть Вставка ▸ Файл креслення..., щоб спробувати ще раз.
+	There is no drawing file at {path}.	За шляхом {path} немає файлу креслення.
+	{name} is already a block in this drawing, so its definition is placed, not the file's (to replace it, type -INSERT and the file's path). Pick the insertion point.	{name} уже є блоком цього креслення, тому вставляється його визначення, а не визначення з файлу (щоб замінити його, введіть -INSERT і шлях до файлу). Вкажіть точку вставки.

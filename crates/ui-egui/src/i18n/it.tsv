@@ -1594,9 +1594,27 @@ menu	Modify	Edita
 	Scroll tabs left	Scorri le schede a sinistra
 	Scroll tabs right	Scorri le schede a destra
 	Insert a Drawing File...	Inserisci un file di disegno...
-	Place a DWG or DXF file in this drawing as a block	Inserisci un file DWG o DXF in questo disegno come blocco
 	There is no file dialog here: type -INSERT and the drawing's path.	Qui non c'è una finestra di scelta file: digita -INSERT e il percorso del disegno.
 	The drawing could not be inserted.	Impossibile inserire il disegno.
 	Pick the insertion point of {name} on the drawing.	Indica sul disegno il punto di inserimento di {name}.
 	Drawing File...	File di disegno...
 	This device has no {own}: the sheet is on {paper}. Tick Fit to paper or choose another paper.	Questo dispositivo non ha {own}: il foglio è su {paper}. Spunta Adatta al foglio o scegli un altro formato.
+	Place a DWG or DXF file in this drawing as a block, at scale 1 and rotation 0	Inserisci un file DWG o DXF in questo disegno come blocco, in scala 1 e con rotazione 0
+	There is no file system here: a drawing file can't be inserted. Open it and copy what you need instead.	Qui non c'è un file system: non si può inserire un file di disegno. Aprilo e copia quello che ti serve.
+	Another command started while the file dialog was open; choose Insert ▸ Drawing File... again.	Un altro comando è partito mentre la finestra di scelta file era aperta; scegli di nuovo Inserisci ▸ File di disegno... per riprovare.
+	There is no drawing file at {path}.	Non c'è nessun file di disegno in {path}.
+	{name} is already a block in this drawing, so its definition is placed, not the file's (to replace it, type -INSERT and the file's path). Pick the insertion point.	{name} è già un blocco di questo disegno, quindi viene inserita la sua definizione, non quella del file (per sostituirla digita -INSERT e il percorso del file). Indica il punto di inserimento.
+	A sheet of the width and height you type	Un foglio della larghezza e altezza che digiti
+	Create a plot style table and use it here	Crea una tabella degli stili di stampa e usala qui
+	Edit this plot style table in the Plot Style Manager	Modifica questa tabella nel Gestore stili di stampa
+	Type a paper size first	Prima digita un formato carta
+	Paper units	Unità della carta
+	What one paper-space unit is on this layout	A cosa corrisponde un'unità dello spazio carta in questo layout
+	Insertion Point	Punto di inserimento
+	Insertion scale	Scala di inserimento
+	Multiple Insert	Inserimento multiplo
+	Units to scale inserted content	Unità per scalare il contenuto inserito
+	Paper Text Height	Altezza testo sulla carta
+	Capture hatch tile	Cattura tessera di tratteggio
+	Create a custom hatch pattern	Crea un modello di tratteggio personalizzato
+	Save as New Style...	Salva come nuovo stile...
