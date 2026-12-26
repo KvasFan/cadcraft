@@ -4,8 +4,9 @@
 mod capture;
 mod patfile;
 pub(super) use edit::{set_pattern, takes_pattern};
+pub(super) use patfile::run_patterns;
 pub use patfile::{PatternChoice, pattern_choices, pattern_choices_in, register_drawing_patterns};
-pub(super) use patfile::{drawing_lines, run_patterns};
+pub(crate) use patfile::{drawing_lines, user_pattern};
 
 use cadcraft_color::Color;
 use cadcraft_doc::library::{MIN_HATCH_PATTERN_SCALE, is_supported_hatch_pattern_scale};
@@ -61,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{handles?}")
             // Typed with nothing selected it asks for objects, as in AutoCAD, rather than converting none.
             .interactive(|_| Ok(Box::new(SelectRun::new("region", "REGION")))),
-        CommandSpec::new("hatchedit", "Hatch Edit", edit::run_hatchedit).menu(&["Modify", "Object", "Hatch..."]).alias(&["he", "-hatchedit"]).params("{handles?, pattern?, scale?, angle?, gradient?: {name?, color1?, color2?, angle? (degrees), centered?} (makes or changes a gradient fill; `pattern` turns it back), associative?: bool (false unlinks; true links each loop to a closed object of the same shape, or to `boundary` objects), boundary?: [hex], addPoints?: [[x,y]], addCorners?: [[[x,y], …]] (a boundary per polygon of three or more corners), addBoundary?: [hex], removeLoops?: [zero-based index] (geometry edits require one hatch), style?, origin? | originMode?, separate?: true, recreate?: \"polyline\"|\"region\", associate?: bool (link to the recreated boundary)}").interactive(|s| Ok(Box::new(edit::HatchEditM::new(s)))),
+        CommandSpec::new("hatchedit", "Hatch Edit", edit::run_hatchedit).menu(&["Modify", "Object", "Hatch..."]).alias(&["he", "-hatchedit"]).params("{handles?, pattern?, scale?, angle?, gradient?: {name?, color1?, color2?, angle? (degrees), centered?} (makes or changes a gradient fill; `pattern` turns it back), associative?: bool (false unlinks; true links each loop to a closed object of the same shape, or to `boundary` objects), boundary?: [hex], addPoints?: [[x,y]], addCorners?: [[[x,y], …]] (a boundary per polygon of three or more corners), addBoundary?: [hex], removeLoops?: [zero-based index] (geometry edits require one hatch), style?, origin? | originMode?, separate?: true, recreate?: \"polyline\"|\"region\" (every hatch must be in the current space), associate?: bool (link to the recreated boundary)}").interactive(|s| Ok(Box::new(edit::HatchEditM::new(s)))),
         CommandSpec::new("hatchgenerateboundary", "Generate Boundary", edit::run_hatchgenerateboundary)
             .params("{handles?} (a closed polyline around each boundary loop of the hatches, which stay as they are) → handles")
             .interactive(|_| Ok(Box::new(SelectRun::new("hatchgenerateboundary", "HATCHGENERATEBOUNDARY")))),
@@ -2936,6 +2937,33 @@ mod tests {
         let hex: Vec<String> = hs.iter().map(|h| h.hex()).collect();
         let r = s.execute("hatch", &json!({ "handles": hex }));
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Review of #3916: as many separate LINEs as HATCHPICK takes leave room for a closed object,
+    /// picked with them or after them.
+    #[test]
+    fn hatchpick_keeps_a_closed_object_beside_as_many_lines_as_it_takes() {
+        for together in [true, false] {
+            let mut s = Session::new();
+            for i in 0..MAX_OPEN_CURVES {
+                let x = 100.0 + 3.0 * i as f64;
+                s.execute("line", &json!({ "points": [[x, 0], [x + 1.0, 0]] })).unwrap();
+            }
+            let lines = s.doc().unwrap().model.handles();
+            s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+            let rect = *s.doc().unwrap().model.handles().last().unwrap();
+            s.start("hatchpick").unwrap();
+            s.input(Input::Text("Objects".into())).unwrap();
+            if together {
+                s.input(Input::Pick(lines.iter().copied().chain([rect]).collect())).unwrap();
+            } else {
+                s.input(Input::Pick(lines)).unwrap();
+                s.input(Input::Pick(vec![rect])).unwrap();
+            }
+            s.input(Input::Enter).unwrap();
+            let kept = s.hatch_picks.as_ref().map(|p| p.handles.clone()).unwrap_or_default();
+            assert_eq!(kept, [rect], "together: {together}");
+        }
     }
 
     /// Review of #3916: open curves in Model and in a layout don't make one boundary.
