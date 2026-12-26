@@ -1798,7 +1798,7 @@
 	Another command started while the file dialog was open; choose Insert ▸ Drawing File... again.	Поки був відкритий діалог вибору файлу, почалася інша команда; знову виберіть Вставка ▸ Файл креслення..., щоб спробувати ще раз.
 	There is no drawing file at {path}.	За шляхом {path} немає файлу креслення.
 	{name} is already a block in this drawing, so its definition is placed, not the file's (to replace it, type -INSERT and the file's path). Pick the insertion point.	{name} уже є блоком цього креслення, тому вставляється його визначення, а не визначення з файлу (щоб замінити його, введіть -INSERT і шлях до файлу). Вкажіть точку вставки.
-	{name} is drawn far from its base point, so its lower left corner goes where you click. To have it at its own coordinates, use INSERT with this name at 0,0 afterwards.	{name} накреслено далеко від базової точки, тому його лівий нижній кут стане там, де ви клацнете. Щоб мати його у власних координатах, потім використайте INSERT з цією назвою в 0,0.
+	{name} is drawn far from its base point, so its lower left corner goes where you click. To have it at its own coordinates, use INSERT with this name at {base} afterwards.	{name} накреслено далеко від базової точки, тому його лівий нижній кут стане там, де ви клацнете. Щоб мати його у власних координатах, потім використайте INSERT з цією назвою в {base}.
 	Show Menu Bar	Показати рядок меню
 	Dock the command line below the drawing	Закріпити командний рядок під кресленням
 	Turned off, it floats over the drawing. Drag its top edge to show more or fewer lines.	Якщо вимкнено, він плаває над кресленням. Потягніть верхній край, щоб показати більше або менше рядків.
@@ -1829,3 +1829,8 @@
 	Scale: drawing units	Масштаб: одиниці креслення
 	drawing units	одиниць креслення
 	How many drawing units a length on paper shows. A ratio such as 1:50 typed in either field sets both.	Скільки одиниць креслення показує довжина на папері. Співвідношення на кшталт 1:50, введене в будь-яке поле, задає обидва.
+	{name} is inserted.	{name} вставлено.
+	{name} is inserted. The view did not show it, so it was zoomed to it.	{name} вставлено. Його не було видно, тому вигляд переміщено до креслення.
+	{name} is inserted, but there are no objects in its model space to show.	{name} вставлено, але в його просторі моделі немає об'єктів для показу.
+	{name} is inserted, but its layers are off or frozen, so nothing shows.	{name} вставлено, але його шари вимкнено або заморожено, тому нічого не видно.
+	Another command started in another drawing while the file dialog was open; nothing was done with {path}.	Поки вікно файлів було відкрите, в іншому кресленні почалася інша команда; з {path} нічого не зроблено.

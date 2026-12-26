@@ -1618,7 +1618,7 @@ menu	Modify	Edita
 	Capture hatch tile	Cattura tessera di tratteggio
 	Create a custom hatch pattern	Crea un modello di tratteggio personalizzato
 	Save as New Style...	Salva come nuovo stile...
-	{name} is drawn far from its base point, so its lower left corner goes where you click. To have it at its own coordinates, use INSERT with this name at 0,0 afterwards.	{name} è disegnato lontano dal suo punto base, quindi il suo angolo in basso a sinistra va dove fai clic. Per averlo alle sue coordinate, usa poi INSERT con questo nome in 0,0.
+	{name} is drawn far from its base point, so its lower left corner goes where you click. To have it at its own coordinates, use INSERT with this name at {base} afterwards.	{name} è disegnato lontano dal suo punto base, quindi il suo angolo in basso a sinistra va dove fai clic. Per averlo alle sue coordinate, usa poi INSERT con questo nome in {base}.
 	Show Menu Bar	Mostra barra dei menu
 	Dock the command line below the drawing	Ancora la riga di comando sotto il disegno
 	Turned off, it floats over the drawing. Drag its top edge to show more or fewer lines.	Se disattivato, fluttua sopra il disegno. Trascina il bordo superiore per mostrare più o meno righe.
@@ -1644,3 +1644,8 @@ menu	Modify	Edita
 	Scale: drawing units	Scala: unità di disegno
 	drawing units	unità di disegno
 	How many drawing units a length on paper shows. A ratio such as 1:50 typed in either field sets both.	Quante unità di disegno mostra una lunghezza su carta. Un rapporto come 1:50 digitato in uno dei campi li imposta entrambi.
+	{name} is inserted.	{name} è inserito.
+	{name} is inserted. The view did not show it, so it was zoomed to it.	{name} è inserito. Non era visibile, quindi la vista è stata portata sul disegno.
+	{name} is inserted, but there are no objects in its model space to show.	{name} è inserito, ma il suo spazio modello non contiene oggetti da mostrare.
+	{name} is inserted, but its layers are off or frozen, so nothing shows.	{name} è inserito, ma i suoi layer sono spenti o congelati, quindi non si vede nulla.
+	Another command started in another drawing while the file dialog was open; nothing was done with {path}.	Mentre la finestra dei file era aperta è partito un altro comando in un altro disegno; con {path} non è stato fatto nulla.
