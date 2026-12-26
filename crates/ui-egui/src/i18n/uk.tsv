@@ -1798,3 +1798,34 @@
 	Another command started while the file dialog was open; choose Insert ▸ Drawing File... again.	Поки був відкритий діалог вибору файлу, почалася інша команда; знову виберіть Вставка ▸ Файл креслення..., щоб спробувати ще раз.
 	There is no drawing file at {path}.	За шляхом {path} немає файлу креслення.
 	{name} is already a block in this drawing, so its definition is placed, not the file's (to replace it, type -INSERT and the file's path). Pick the insertion point.	{name} уже є блоком цього креслення, тому вставляється його визначення, а не визначення з файлу (щоб замінити його, введіть -INSERT і шлях до файлу). Вкажіть точку вставки.
+	{name} is drawn far from its base point, so its lower left corner goes where you click. To have it at its own coordinates, use INSERT with this name at 0,0 afterwards.	{name} накреслено далеко від базової точки, тому його лівий нижній кут стане там, де ви клацнете. Щоб мати його у власних координатах, потім використайте INSERT з цією назвою в 0,0.
+	Show Menu Bar	Показати рядок меню
+	Dock the command line below the drawing	Закріпити командний рядок під кресленням
+	Turned off, it floats over the drawing. Drag its top edge to show more or fewer lines.	Якщо вимкнено, він плаває над кресленням. Потягніть верхній край, щоб показати більше або менше рядків.
+	Width (in)	Ширина (дюйми)
+	Height (in)	Висота (дюйми)
+	Width (mm)	Ширина (мм)
+	Height (mm)	Висота (мм)
+	Type a size from {min} to {max} in	Введіть розмір від {min} до {max} дюймів
+	Type a size from {min} to {max} mm	Введіть розмір від {min} до {max} мм
+	Custom size	Власний розмір
+	A sheet of the width and height you type	Аркуш введеної ширини та висоти
+	Paper units	Одиниці паперу
+	Inches	Дюйми
+	Millimeters	Міліметри
+	Edit...	Редагувати...
+	What one paper-space unit is on this layout	Чому дорівнює одна одиниця простору аркуша на цьому аркуші
+	Create a plot style table and use it here	Створити таблицю стилів друку та використати її тут
+	Edit this plot style table in the Plot Style Manager	Редагувати цю таблицю стилів друку в диспетчері стилів друку
+	Type a paper size first	Спочатку введіть розмір паперу
+	Sheet	Аркуш
+	Looking for the system printers	Пошук системних принтерів
+	{sheet} (exports only this sheet)	{sheet} (експортує лише цей аркуш)
+	{sheet} (prints only this sheet)	{sheet} (друкує лише цей аркуш)
+	Scale: mm on paper	Масштаб: мм на папері
+	mm =	мм =
+	Scale: in on paper	Масштаб: дюйми на папері
+	in =	дюйм =
+	Scale: drawing units	Масштаб: одиниці креслення
+	drawing units	одиниць креслення
+	How many drawing units a length on paper shows. A ratio such as 1:50 typed in either field sets both.	Скільки одиниць креслення показує довжина на папері. Співвідношення на кшталт 1:50, введене в будь-яке поле, задає обидва.
