@@ -1537,6 +1537,9 @@ menu	Modify	Edita
 	Plot to file	Stampa su file
 	Save the plot as a PDF file you choose after OK, instead of printing it	Salva la stampa in un file PDF scelto dopo OK, invece di stamparla
 	This device writes a file: OK asks where	Questo dispositivo scrive un file: OK chiede dove
+	This device has no {own}: the sheet is on {paper}. Tick Fit to paper or choose another paper.	Questo dispositivo non ha {own}: il foglio è su {paper}. Spunta Adatta al foglio o scegli un altro formato.
+	SVG draws the sheet at 1:1: Fit to paper and the scale do not apply	L'SVG disegna il foglio in scala 1:1: Adatta al foglio e la scala non si applicano
+	{path}: a drawing can't store this file name. Take the backslash, or the space or quotation mark at its end, out of the name first.	{path}: un disegno non può conservare questo nome di file. Togli prima dal nome la barra rovesciata, oppure lo spazio o le virgolette alla fine.
 	Looking for printers…	Ricerca delle stampanti…
 	Refresh printers	Aggiorna stampanti
 	Ask the system for its printers again (a printer just added or switched on)	Chiede di nuovo al sistema le sue stampanti (una stampante appena aggiunta o accesa)
@@ -1601,8 +1604,7 @@ menu	Modify	Edita
 	The drawing could not be inserted.	Impossibile inserire il disegno.
 	Pick the insertion point of {name} on the drawing.	Indica sul disegno il punto di inserimento di {name}.
 	Drawing File...	File di disegno...
-	This device has no {own}: the sheet is on {paper}. Tick Fit to paper or choose another paper.	Questo dispositivo non ha {own}: il foglio è su {paper}. Spunta Adatta al foglio o scegli un altro formato.
-	Place a DWG or DXF file in this drawing as a block, at scale 1 and rotation 0	Inserisci un file DWG o DXF in questo disegno come blocco, in scala 1 e con rotazione 0
+	Place a DWG or DXF file in this drawing as a block; its place, scale and rotation are asked on the drawing	Inserisce un file DWG o DXF in questo disegno come blocco; posizione, scala e rotazione si danno sul disegno
 	There is no file system here: a drawing file can't be inserted. Open it and copy what you need instead.	Qui non c'è un file system: non si può inserire un file di disegno. Aprilo e copia quello che ti serve.
 	Another command started while the file dialog was open; choose Insert ▸ Drawing File... again.	Un altro comando è partito mentre la finestra di scelta file era aperta; scegli di nuovo Inserisci ▸ File di disegno... per riprovare.
 	There is no drawing file at {path}.	Non c'è nessun file di disegno in {path}.
@@ -1652,3 +1654,4 @@ menu	Modify	Edita
 	{name} is inserted, but there are no objects in its model space to show.	{name} è inserito, ma il suo spazio modello non contiene oggetti da mostrare.
 	{name} is inserted, but its layers are off or frozen, so nothing shows.	{name} è inserito, ma i suoi layer sono spenti o congelati, quindi non si vede nulla.
 	Another command started in another drawing while the file dialog was open; nothing was done with {path}.	Mentre la finestra dei file era aperta è partito un altro comando in un altro disegno; con {path} non è stato fatto nulla.
+	Exit	Esci

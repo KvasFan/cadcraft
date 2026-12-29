@@ -1561,6 +1561,9 @@
 	Plot to file	Друк у файл
 	Save the plot as a PDF file you choose after OK, instead of printing it	Зберегти друк у PDF-файл, який ви виберете після OK, замість друку
 	This device writes a file: OK asks where	Цей пристрій записує файл: «Гаразд» запитає, куди
+	This device has no {own}: the sheet is on {paper}. Tick Fit to paper or choose another paper.	Цей пристрій не має {own}: аркуш на {paper}. Позначте «Вписати в папір» або виберіть інший папір.
+	SVG draws the sheet at 1:1: Fit to paper and the scale do not apply	SVG креслить аркуш у масштабі 1:1: «Вписати в папір» і масштаб не діють
+	{path}: a drawing can't store this file name. Take the backslash, or the space or quotation mark at its end, out of the name first.	{path}: креслення не може зберегти таку назву файлу. Спершу приберіть із назви зворотну скісну риску або пробіл чи лапки в кінці.
 	Looking for printers…	Пошук принтерів…
 	Refresh printers	Оновити принтери
 	Ask the system for its printers again (a printer just added or switched on)	Знову запитати в системи її принтери (щойно доданий або увімкнений принтер)
@@ -1795,8 +1798,7 @@
 	The drawing could not be inserted.	Не вдалося вставити креслення.
 	Pick the insertion point of {name} on the drawing.	Вкажіть на кресленні точку вставки {name}.
 	Drawing File...	Файл креслення...
-	This device has no {own}: the sheet is on {paper}. Tick Fit to paper or choose another paper.	Цей пристрій не має {own}: аркуш на {paper}. Позначте «Вписати в папір» або виберіть інший папір.
-	Place a DWG or DXF file in this drawing as a block, at scale 1 and rotation 0	Розмістити файл DWG або DXF у цьому кресленні як блок, у масштабі 1 і з поворотом 0
+	Place a DWG or DXF file in this drawing as a block; its place, scale and rotation are asked on the drawing	Вставити файл DWG або DXF у це креслення як блок; місце, масштаб і поворот запитуються на кресленні
 	There is no file system here: a drawing file can't be inserted. Open it and copy what you need instead.	Тут немає файлової системи: файл креслення не можна вставити. Відкрийте його і скопіюйте потрібне.
 	Another command started while the file dialog was open; choose Insert ▸ Drawing File... again.	Поки був відкритий діалог вибору файлу, почалася інша команда; знову виберіть Вставка ▸ Файл креслення..., щоб спробувати ще раз.
 	There is no drawing file at {path}.	За шляхом {path} немає файлу креслення.
@@ -1837,3 +1839,4 @@
 	{name} is inserted, but there are no objects in its model space to show.	{name} вставлено, але в його просторі моделі немає об'єктів для показу.
 	{name} is inserted, but its layers are off or frozen, so nothing shows.	{name} вставлено, але його шари вимкнено або заморожено, тому нічого не видно.
 	Another command started in another drawing while the file dialog was open; nothing was done with {path}.	Поки вікно файлів було відкрите, в іншому кресленні почалася інша команда; з {path} нічого не зроблено.
+	Exit	Вийти
