@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `theme` | `"system"`, `"light"` or `"dark"` |
 //! | `animations` | `"system"`, `"on"` or `"off"`: dialog and menu fades and smoothed scrolling |
-//! | `interfaceLanguage` | `"auto"`, `"en"`, `"uk"`, `"pt-BR"`, `"de"`, `"es"`, `"cs"`, `"sk"`, `"ru"`, `"fr"`, `"zh"`, `"it"`, `"ko"`, `"sv"`, `"ar"`, `"he"`, `"hu"`, `"tr"`, `"bs"`, `"vi"`, `"el"`, `"ka"`, `"ta"`, `"nl"`, `"pt-PT"`, `"fi"`, `"bn"` or `"th"` |
+//! | `interfaceLanguage` | `"auto"`, `"en"`, `"uk"`, `"pt-BR"`, `"de"`, `"es"`, `"cs"`, `"sk"`, `"ru"`, `"fr"`, `"zh"`, `"zh-TW"`, `"it"`, `"ko"`, `"sv"`, `"ar"`, `"he"`, `"hu"`, `"tr"`, `"bs"`, `"vi"`, `"el"`, `"ka"`, `"ta"`, `"nl"`, `"pt-PT"`, `"fi"`, `"bn"` or `"th"` |
 //! | `saveFormat` | `"dxf"` or `"dwg"`: the format Save As suggests for new drawings |
 //! | `saveVersion` | `"2000"` … `"2018"`: the version drawings with no file yet are saved in |
 //! | `SAVETIME` | minutes between automatic saves, 0–600 (0: off) |
@@ -25,6 +25,7 @@
 //! | `systemCursor` | keep the system cursor visible over the drawing area |
 //! | `systemTitleBar` | where the desktop leaves the window frame to the app (GNOME on Wayland), keep the desktop's frame instead of the framework's title bar with the window buttons |
 //! | `historyLines` | command-line history lines, 0–12 |
+//! | `commandLineWidth` | the floating command line's width in points, 360–8192; `null`: it follows the drawing area's (default) |
 //! | `modelBackground`, `paperBackground` | `"#rrggbb"`, or `null` for the default |
 //! | `selectionColor` | the colour selected objects are highlighted in: `"#rrggbb"`, or `null` for the theme's |
 //! | `snapMarkerSize` | object snap marker size in points, 5–31 |
@@ -281,6 +282,7 @@ struct UiChanges {
     system_cursor: Option<bool>,
     system_title_bar: Option<bool>,
     history_lines: Option<usize>,
+    cmdline_width: Option<Option<f32>>,
     model_background: Option<Option<Color32>>,
     paper_background: Option<Option<Color32>>,
     selection_color: Option<Option<Color32>>,
@@ -331,6 +333,17 @@ fn parse_ui(key: &str, v: &Value, c: &mut UiChanges) -> Result<bool, String> {
         "historyLines" => {
             let n = v.as_u64().filter(|n| *n <= crate::cmdline::MAX_LINES as u64).ok_or("historyLines must be a whole number from 0 to 12")?;
             c.history_lines = Some(n as usize);
+        }
+        "commandLineWidth" => {
+            c.cmdline_width = Some(match v {
+                Value::Null => None,
+                _ => Some(
+                    v.as_f64()
+                        .map(|n| n as f32)
+                        .filter(|n| crate::cmdline::BAR_WIDTHS.contains(n))
+                        .ok_or("commandLineWidth must be from 360 to 8192, or null")?,
+                ),
+            });
         }
         "modelBackground" => c.model_background = Some(color_param(key, v)?),
         "paperBackground" => c.paper_background = Some(color_param(key, v)?),
@@ -413,6 +426,7 @@ fn ui_json(app: &CadApp) -> Map<String, Value> {
     m.insert("systemCursor".into(), json!(app.ui.system_cursor));
     m.insert("systemTitleBar".into(), json!(app.ui.system_title_bar));
     m.insert("historyLines".into(), json!(app.ui.history_lines));
+    m.insert("commandLineWidth".into(), json!(app.ui.cmdline_width));
     m.insert("modelBackground".into(), color_json(o.model_background));
     m.insert("paperBackground".into(), color_json(o.paper_background));
     m.insert("selectionColor".into(), color_json(o.selection_color));
@@ -477,15 +491,27 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     let reset = engine.get("reset").and_then(Value::as_bool) == Some(true);
     // The drawing's style before everything else: the drawing can refuse it (a bad value, or a
     // dimension outside REFEDIT's working set), and then nothing at all was applied. The engine
-    // checks its part (and refuses unknown names) next; if it refuses, the style is put back.
-    let styled = match &ui.dim_style {
-        Some(style) => set_current_dim_style(app, style)?,
-        None => false,
+    // checks its part (and refuses unknown names) next; if it refuses, the drawing is put back as
+    // it was, with its undo and redo steps and those of a waiting command or routine (not by
+    // Undo: with UNDO Control None no step was recorded, and an undone step would stay on the
+    // redo stack).
+    let kept = match &ui.dim_style {
+        Some(style) if !style.is_empty() => app.session.checkpoint(),
+        _ => None,
     };
-    if let Err(e) = app.session.execute("options", &Value::Object(engine)) {
-        if styled {
-            app.session.undo().map_err(|u| format!("{e} (dimStyle was applied and could not be taken back: {u})"))?;
+    let put_back = |app: &mut CadApp| {
+        if let Some(kept) = kept {
+            app.session.restore_checkpoint(kept);
         }
+    };
+    if let Some(style) = &ui.dim_style
+        && let Err(e) = set_current_dim_style(app, style)
+    {
+        put_back(app);
+        return Err(e);
+    }
+    if let Err(e) = app.session.execute("options", &Value::Object(engine)) {
+        put_back(app);
         return Err(e.to_string());
     }
     if reset {
@@ -512,6 +538,9 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     }
     if let Some(n) = ui.history_lines {
         app.ui.history_lines = n;
+    }
+    if let Some(w) = ui.cmdline_width {
+        app.ui.cmdline_width = w;
     }
     if let Some(c) = ui.model_background {
         app.options.model_background = c;
@@ -566,13 +595,11 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
 }
 
 /// Set `style` on the open drawing's current dimension style: a value the drawing refuses is an
-/// error. `true` when the drawing changed, as one undo step.
-fn set_current_dim_style(app: &mut CadApp, style: &Map<String, Value>) -> Result<bool, String> {
+/// error, with the drawing possibly changed ([`run_json`] puts it back).
+fn set_current_dim_style(app: &mut CadApp, style: &Map<String, Value>) -> Result<(), String> {
     if style.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
-    let steps = |app: &CadApp| app.session.state().map_or(0, |st| st.revision);
-    let before = steps(app);
     if let Some(name) = current_dim_style_name(app) {
         let mut params = style.clone();
         params.insert("name".into(), json!(name));
@@ -583,7 +610,7 @@ fn set_current_dim_style(app: &mut CadApp, style: &Map<String, Value>) -> Result
             return Err(format!("dimStyle: invalid value for {}", names.join(", ")));
         }
     }
-    Ok(steps(app) != before)
+    Ok(())
 }
 
 /// Right-Click Customization's settings (the time-sensitive switch aside) from `c`.
