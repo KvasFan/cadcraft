@@ -11,10 +11,10 @@
 /// CADCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
 #[cfg(not(target_arch = "wasm32"))]
-pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
+pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.cadcraft.png")),
     accent: Some([0x3e, 0xa6, 0xe8]),
-    ..craft_update::suite::CADCRAFT
+    ..craft::update::suite::CADCRAFT
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -433,9 +433,9 @@ pub struct CadApp {
     /// The panel arrangement the dock shows and the panels' specs ([`docking::LiveDock`]).
     pub(crate) dock: docking::LiveDock,
     /// Who CADCraft is to the framework's dock and dialogs ([`framework`]).
-    framework_host: std::sync::Arc<craft_host::Host>,
+    framework_host: std::sync::Arc<craft::host::Host>,
     /// The framework dialogs CADCraft keeps open (the update dialogs), run after its own UI.
-    pub framework_dialogs: craft_ui::dialog::DialogHost,
+    pub framework_dialogs: craft::ui::dialog::DialogHost,
     /// One synthetic batch has been put into `RawInput` and is waiting for a real `App::ui` call.
     pub(crate) synthetic_injected: bool,
     /// The agent folders in force while input an agent queued (`ui.click`, `ui.key`, `ui.text`…)
@@ -604,7 +604,7 @@ impl CadApp {
             restore_modifiers: None,
             dock: docking::LiveDock::default(),
             framework_host: framework::host(),
-            framework_dialogs: craft_ui::dialog::DialogHost::default(),
+            framework_dialogs: craft::ui::dialog::DialogHost::default(),
             synthetic_injected: false,
             agent_input_roots: None,
             ui_frames: 0,
@@ -830,6 +830,9 @@ impl CadApp {
         // MENUBAR or TOOLBAR request applied at once.
         self.sync_bars();
         let r = self.session.execute(id, &params).map_err(|error| match &error {
+            cadcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "area" && msg == "Too many hatch islands to measure the filled area." => {
+                crate::tl!("Too many hatch islands to measure the filled area.").to_owned()
+            }
             cadcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "hatch.capture" => match msg.as_str() {
                 "Pick two opposite corners for the tile" => crate::tl!("Pick two opposite corners for the tile").to_owned(),
                 "A segment is too small for the tile capture precision." => {
@@ -1222,6 +1225,11 @@ impl CadApp {
             }
             return;
         }
+        // Checked before anything else uses the path: a refused one is never opened, and on Windows
+        // a network path is refused before its host is contacted.
+        if let Err(e) = cadcraft_engine::file_access::check_read(path) {
+            return self.open_failed(format!("open: {e}"));
+        }
         if self.select_open_drawing(path) {
             return;
         }
@@ -1307,7 +1315,9 @@ impl CadApp {
             }
             first = false;
             let f = self.launch_lisp.files.remove(0);
-            self.open_path(&f);
+            // The person named it at launch: a frame that carries the agent folders (input an
+            // agent queued is still waiting) does not hold its loading to them.
+            cadcraft_engine::file_access::confine(None, || self.open_path(&f));
         }
         if self.launch_lisp.files.is_empty() {
             self.launch_lisp = LaunchLisp::default();
@@ -1365,9 +1375,8 @@ impl CadApp {
     /// OPEN is reported. Called every frame. Once no read is left, it loads the LISP files that
     /// waited for them ([`Self::open_lisp_files_after_reads`]).
     pub fn finish_opening(&mut self) {
-        let unattended = self.opening.unattended_paths();
-        for (path, outcome) in self.opening.poll() {
-            self.opening.unattended = unattended.contains(&path);
+        for opening::Finished { path, outcome, unattended, roots } in self.opening.poll() {
+            self.opening.unattended = unattended;
             // Asked before anything below changes what is active.
             let spare = self.unused_stand_in(&path);
             // A drawing may have been opened or saved at this path while the read was pending.
@@ -1384,7 +1393,8 @@ impl CadApp {
                 self.ui.recent_files.retain(|p| *p != path);
             }
             let r = match outcome {
-                Ok(f) => self.session.finish_open(f).map_err(|e| e.to_string()),
+                // Its xrefs and images are read here, held to the folders the open was.
+                Ok(f) => cadcraft_engine::file_access::confine(roots.as_ref(), || self.session.finish_open(f)).map_err(|e| e.to_string()),
                 Err(e) => Err(e),
             };
             if let Err(e) = &r {
@@ -1493,7 +1503,7 @@ impl CadApp {
             return None;
         }
         if is_lisp_file(name) {
-            self.load_lisp(name, &String::from_utf8_lossy(bytes));
+            self.load_lisp(name, &cadcraft_engine::cmd::file::decode_script(bytes));
             return None;
         }
         let data = cadcraft_engine::cmd::file::base64_encode(bytes);
@@ -1720,7 +1730,7 @@ impl CadApp {
         }
         // `will_rerun` is false on the settled (final) pass of a frame, whether the frame is
         // single-pass or the second pass after a layout discard; a pass that will run again is skipped.
-        if !craft_ui::runtime::frame::will_rerun(&ctx) {
+        if !craft::ui::runtime::frame::will_rerun(&ctx) {
             self.ui_frames = self.ui_frames.saturating_add(1);
             capture::issue(self, &ctx);
         }
@@ -1777,6 +1787,7 @@ impl CadApp {
 
     /// Input-derived work, once per layout frame.
     fn ui_input(&mut self, ctx: &egui::Context) {
+        canvas::note_scroll(self, ctx);
         menus::alt_shows_menu_bar(self, ctx);
         menus::shortcuts(self, ctx);
         self.zoom_keys(ctx, egui::ViewportId::ROOT);
@@ -1847,12 +1858,12 @@ impl CadApp {
         updates_ui::show(self, ui.ctx());
         dialogs::show(self, ui.ctx());
         palettes::patterns::prompt_picker(self, ui.ctx());
-        closing::prompt(self, ui.ctx());
-        save_loss::prompt(self, ui.ctx());
-        save_changed::prompt(self, ui.ctx());
+        closing::prompt(self, ui);
+        save_loss::prompt(self, ui);
+        save_changed::prompt(self, ui);
         layout_template::prompt(self, ui.ctx());
         opening::failed_alert(self, ui.ctx());
-        autosave::show(self, ui.ctx());
+        autosave::show(self, ui);
         autosave::gpu_notice(self, ui.ctx());
         autosave::failure_notice(self, ui.ctx());
         self.run_framework_dialogs(ui);
@@ -2032,7 +2043,7 @@ mod tests {
         crate::framework::install_headless(&ctx);
         frame(&mut a, &ctx, None);
         assert_eq!(a.fonts_language, Some("en"));
-        assert!(craft_ui::fonts::on_demand_registered(&ctx).is_empty(), "no on-demand font before drawing non-Latin text");
+        assert!(craft::ui::fonts::on_demand_registered(&ctx).is_empty(), "no on-demand font before drawing non-Latin text");
         let installed_generation = a.fonts_generation;
         if let Some(d) = a.session.docs.first_mut() {
             let mut doc = (*d.doc).clone();
@@ -2043,11 +2054,11 @@ mod tests {
         }
         let name = "도면 레이어";
         let needs_on_demand = ctx.fonts_mut(|f| !f.has_glyphs(&theme::body(), name));
-        let has_hangul = craft_ui::fonts::FontCandidates::files(&craft_ui::fonts::SystemCandidates, "Hang", None).into_iter().any(|p| p.is_file());
+        let has_hangul = craft::ui::fonts::FontCandidates::files(&craft::ui::fonts::SystemCandidates, "Hang", None).into_iter().any(|p| p.is_file());
         if has_hangul {
             assert!(fonts_show(&mut a, &ctx, name), "the layer name shows its characters, not boxes");
             if needs_on_demand {
-                assert!(!craft_ui::fonts::on_demand_registered(&ctx).is_empty(), "drawing the Hangul layer name registers an on-demand font");
+                assert!(!craft::ui::fonts::on_demand_registered(&ctx).is_empty(), "drawing the Hangul layer name registers an on-demand font");
             }
             assert_eq!(a.fonts_generation, installed_generation, "the font stack is not installed again for a name");
         }
@@ -2223,7 +2234,7 @@ mod tests {
     /// same `logic` call included.
     #[test]
     fn an_agents_routine_is_confined_from_the_same_frame_on() {
-        use craft_automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
+        use craft::automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
         let dir = std::env::temp_dir().join(format!("cadcraft-lisp-same-frame-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let folder = dir.join("agents");
@@ -2240,7 +2251,7 @@ mod tests {
         let path = outside.to_string_lossy().replace('\\', "/");
         let text = format!("(progn (repeat 300000 (setq x 1)) (setq f (open \"{path}\" \"w\")) (if f (close f)) (prompt \"agent-routine-done\"))");
         let agent = std::thread::spawn(move || {
-            craft_automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
+            craft::automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
                 .map_err(|e| format!("{e:?}"))?
                 .call("cmdline.input", json!({"text": text}))
         });
@@ -2255,6 +2266,56 @@ mod tests {
         assert!(reply.is_ok(), "the window took the request: {reply:?}");
         assert!(a.session.log.iter().any(|l| l.contains("agent-routine-done")), "the routine ran past its file attempt: {:?}", a.session.log);
         assert!(!outside.exists(), "the routine wrote outside the agent folders");
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A function an agent's request defines in a drawing it creates is not called by the app's
+    /// startup step outside the agent folders. The file it names is in the temp folder, outside them.
+    #[test]
+    fn an_agents_startup_function_is_held_to_the_agent_folders() {
+        use craft::automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
+        let dir = std::env::temp_dir().join(format!("cadcraft-lisp-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("agents");
+        let support = dir.join("support");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&support).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "only-outside").unwrap();
+        let mut a = app();
+        a.session.set_lisp_support_dir(Some(support));
+        a.session.new_drawing(false);
+        let link = AgentLink::new(Some(dir.clone()), "CADCraft test");
+        a.agents = agents::Agents::new(link, AgentSwitch::fixed(true, true), Some(dir.clone())).with_default_folder(Some(folder));
+        let ctx = egui::Context::default();
+        a.logic(&ctx);
+        let port = a.agents.status().port.unwrap();
+        let token = std::fs::read_to_string(dir.join(TOKEN_FILE)).unwrap().trim().to_string();
+        let path = outside.to_string_lossy().replace('\\', "/");
+        let text = format!(
+            "new\n(defun S::STARTUP () (setq f (open \"{path}\" \"r\")) (if f (progn (setq got (read-line f)) (close f))) (prompt \"agent-startup-done\"))\n"
+        );
+        let agent = std::thread::spawn(move || {
+            craft::automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
+                .map_err(|e| format!("{e:?}"))?
+                .call("cmdline.script", json!({"text": text}))
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut after = 0;
+        while after < 10 {
+            assert!(std::time::Instant::now() < deadline, "the request never ended");
+            a.logic(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if agent.is_finished() {
+                after += 1;
+            }
+        }
+        let reply = agent.join().expect("the agent thread");
+        assert!(reply.is_ok(), "the window took the request: {reply:?}");
+        assert_eq!(a.session.docs.len(), 2, "the script made a drawing: {:?}", a.session.log);
+        let got = a.session.execute("lisp", &json!({"code": "got"})).unwrap();
+        assert!(!got.to_string().contains("only-outside"), "read outside the agent folders: {got} {:?}", a.session.log);
         drop(a);
         let _ = std::fs::remove_dir_all(dir);
     }
