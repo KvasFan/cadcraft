@@ -2011,10 +2011,6 @@ fn device_where(device: Option<&cadcraft_doc::PlotterConfig>) -> String {
     }
 }
 
-/// The Plot dialog: what to plot (a layout, model space, or several sheets), on which device and
-/// paper, at what scale and with which options. OK prints on a system printer (and, with "Plot to
-/// file", writes the PDF too) or asks where to save the file (where the host has a file dialog),
-/// then runs `plot` with those settings.
 /// The Plot dialog's kept settings, if they are still the ones to show: from this opening of the
 /// dialog (`generation`) and for this drawing. Settings kept for another drawing (shown since,
 /// with layouts of the same names) are not this drawing's: the dialog starts again from its page
@@ -2044,8 +2040,10 @@ fn window_corners(ui: &mut egui::Ui, window: &mut [f64; 4]) {
     }
 }
 
-/// The Plot dialog: what to plot, on which paper and at what scale; OK asks where to save the PDF
-/// (where the host has a file dialog) and runs `plot` with those settings. For Export to PDF
+/// The Plot dialog: what to plot (a layout, model space, or several sheets), on which device and
+/// paper, at what scale and with which options. OK prints on a system printer (and, with "Plot to
+/// file", writes the PDF too) or asks where to save the file (where the host has a file dialog),
+/// then runs `plot` with those settings. For Export to PDF
 /// (`export`) it offers no printer and runs `exportpdf`: no layout's page setup changes, and a plot
 /// style table picked there is kept in the drawing as `plot` keeps it.
 fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool, export: bool) -> Action {
@@ -3012,7 +3010,9 @@ mod plot_dialog_tests {
         assert_eq!(params["plotStyleTable"], json!("monochrome.ctb"));
         assert_eq!(params["margins"], json!(st.page.margins_mm));
 
-        // Back to no device: the device's printable area is not saved with the layout.
+        // Back to no device: the device's printable area is not saved with the layout. The layout has
+        // the device by now, as one left as it was is not sent.
+        s.execute("pagesetup", &params).unwrap();
         st.page.margins_mm = [1.0, 2.0, 3.0, 4.0];
         apply_page_change(&mut st.page, "device", &json!("None"));
         let params = apply_params(s.doc().unwrap(), &st);
