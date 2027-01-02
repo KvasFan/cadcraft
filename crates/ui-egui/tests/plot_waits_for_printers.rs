@@ -27,7 +27,7 @@ fn printers() -> Vec<PlotterConfig> {
     while !ANSWERED.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let papers = vec![DevicePaper { name: "A4".into(), width: 210.0, height: 297.0, margins: [5.0; 4] }];
+    let papers = vec![DevicePaper { name: "A4".into(), width: 210.0, height: 297.0, margins: Some([5.0; 4]) }];
     vec![PlotterConfig { name: "Office".into(), default_paper: "A4".into(), papers, system: true, ..PlotterConfig::default() }]
 }
 

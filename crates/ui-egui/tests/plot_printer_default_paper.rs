@@ -15,7 +15,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn printers() -> Vec<PlotterConfig> {
-    let paper = |name: &str, width, height| DevicePaper { name: name.into(), width, height, margins: [5.0; 4] };
+    let paper = |name: &str, width, height| DevicePaper { name: name.into(), width, height, margins: Some([5.0; 4]) };
     let papers = vec![paper("Letter", 215.9, 279.4), paper("A4", 210.0, 297.0)];
     vec![PlotterConfig { name: "Office".into(), default_paper: "A4".into(), papers, system: true, ..PlotterConfig::default() }]
 }

@@ -1573,6 +1573,59 @@ menu	Modify	Edita
 	Window <	Finestra <
 	Pick the window's corners in the drawing	Indica gli angoli della finestra nel disegno
 	Choose Window to set the corners	Scegli Finestra per impostare gli angoli
+	Another CADCraft window has already opened or discarded this drawing.	Un'altra finestra di CADCraft ha già aperto o scartato questo disegno.
+	Answer the question about the open hyperlink first.	Rispondi prima alla domanda sul collegamento da aprire.
+	A picture of {width} × {height} pixels, kept in the drawing	Un'immagine di {width} × {height} pixel, conservata nel disegno
+	A table of {rows} × {columns} cells	Una tabella di {rows} × {columns} celle
+	built-in, off	integrato, disattivato
+	Copy Address	Copia indirizzo
+	Delete...	Elimina...
+	Delete Profile	Elimina profilo
+	Delete the profile "{name}"?	Eliminare il profilo "{name}"?
+	Drawing Objects	Oggetti del disegno
+	Drawing Objects at Original Coordinates	Oggetti del disegno alle coordinate originali
+	Layer Not Deleted	Layer non eliminato
+	"{name}" is back to the defaults.	"{name}" è tornato ai valori predefiniti.
+	"{name}" is now "{new}".	"{name}" ora si chiama "{new}".
+	"{name}" is now the current profile.	"{name}" è ora il profilo corrente.
+	"{name}" was added.	"{name}" è stato aggiunto.
+	"{name}" was deleted.	"{name}" è stato eliminato.
+	One group for each layer	Un gruppo per ogni layer
+	Only objects copied in this window can be chosen here. Use Ctrl+V to paste text and pictures from the clipboard.	Qui si possono scegliere solo oggetti copiati in questa finestra. Usa Ctrl+V per incollare testo e immagini dagli Appunti.
+	Open Hyperlink	Apri collegamento ipertestuale
+	Open this drawing?	Aprire questo disegno?
+	Open this page in the web browser?	Aprire questa pagina nel browser web?
+	Paste Special	Incolla speciale
+	Paste the clipboard as:	Incolla gli Appunti come:
+	Picture	Immagine
+	Profiles leave the interface language, the panels and the drawing as they are.	I profili lasciano invariati la lingua dell'interfaccia, i pannelli e il disegno.
+	Put the profile "{name}" back to the defaults?	Riportare il profilo "{name}" ai valori predefiniti?
+	Reset Profile	Ripristina profilo
+	Settings left out: {names}	Impostazioni escluse: {names}
+	Show the Model tab, or work inside a viewport, to pick the window there	Mostra la scheda Modello, o lavora dentro una finestra, per indicare lì l'area
+	Show this layout's sheet, outside its viewports, to pick the window there	Mostra il foglio di questo layout, fuori dalle sue finestre, per indicare lì l'area
+	SVG draws the whole sheet at 1:1: Extents, Fit to paper and the scale do not apply	L'SVG disegna l'intero foglio in scala 1:1: Estensioni, Adatta al foglio e la scala non si applicano
+	The address is too long to open.	L'indirizzo è troppo lungo per essere aperto.
+	The boundary picks belong to another drawing or space.	I contorni scelti appartengono a un altro disegno o spazio.
+	The clipboard's cells can't be pasted as a table: {reason}.	Le celle negli Appunti non si possono incollare come tabella: {reason}.
+	The clipboard's text can't be pasted as text: {reason}.	Il testo negli Appunti non si può incollare come testo: {reason}.
+	The picture on the clipboard is too large to paste.	L'immagine negli Appunti è troppo grande per essere incollata.
+	There is already a profile named "{name}".	Esiste già un profilo di nome "{name}".
+	There is no file system here to open a drawing from.	Qui non c'è un file system da cui aprire un disegno.
+	There is nothing on the clipboard to paste into the drawing.	Negli Appunti non c'è nulla da incollare nel disegno.
+	The window was picked in another tab: the plot area is unchanged.	La finestra è stata indicata in un'altra scheda: l'area di stampa non cambia.
+	This recovered drawing has no new recovery copy: changes would be lost if CADCraft stopped. Save it now with Save As.	Questo disegno recuperato non ha una nuova copia di recupero: se CADCraft si arrestasse, le modifiche andrebbero perse. Salvalo ora con Salva con nome.
+	Turn off	Disattiva
+	Turn on	Attiva
+	Write to this mail address?	Scrivere a questo indirizzo e-mail?
+	Align Viewport to Points	Allinea finestra ai punti
+	List Drawings	Elenca disegni
+	Paste Special...	Incolla speciale...
+	Restore Interface	Ripristina interfaccia
+	Synchronize Viewports	Sincronizza finestre
+	Hyperlink	Collegamento ipertestuale
+	Open Hyperlink...	Apri collegamento ipertestuale...
+	Draw Frames Around Text	Disegna cornici attorno al testo
 	Plot offset	Scostamento di stampa
 	Origin: printable area	Origine: area stampabile
 	Plot scale	Scala di stampa

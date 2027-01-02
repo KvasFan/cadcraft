@@ -7,6 +7,8 @@
 //!   (keeping saved `PageSize` labels, nickname, and `ImageableArea` margins offline). Queues without
 //!   a local PPD (driverless IPP Everywhere / AirPrint queues) ask `craft_print::cups::media_catalog`
 //!   and `paper_margins` in parallel with bounded worker threads under one shared listing time budget.
+//!   A queue's last answer is kept for a minute, and a listing goes on with the printable areas
+//!   still missing from it.
 //!   The job names its paper with the queue's own keyword as the `media` option.
 //! - **Windows:** the driver's default paper and printable area (`craft_print::rgb::page`), then
 //!   the standard sizes. The job is sent at its exact size, so craft-print picks the driver's
@@ -41,7 +43,8 @@ pub struct PpdPaper {
     pub name: String,
     pub width: f64,
     pub height: f64,
-    /// Printable area: lower-left x, y and upper-right x, y (points).
+    /// Printable area: lower-left x, y and upper-right x, y (points). `None` while it is not
+    /// known: a driverless queue's paper whose margins have not been read yet.
     pub imageable: Option<[f64; 4]>,
 }
 
@@ -125,7 +128,9 @@ pub fn parse_ppd(text: &str) -> Ppd {
     for (keyword, label) in pages.into_iter().chain(extra) {
         let key = keyword.to_ascii_lowercase();
         let Some([width, height]) = dimensions.remove(&key) else { continue };
-        ppd.papers.push(PpdPaper { name: paper_name(keyword, label), imageable: areas.remove(&key), keyword: keyword.into(), width, height });
+        // A paper the PPD gives no printable area for has no margins, as before: the PPD was read.
+        let imageable = Some(areas.remove(&key).unwrap_or([0.0, 0.0, width, height]));
+        ppd.papers.push(PpdPaper { name: paper_name(keyword, label), imageable, keyword: keyword.into(), width, height });
     }
     ppd
 }
@@ -169,15 +174,15 @@ fn system_device(name: &str, description: &str, default_paper: String, papers: V
 }
 
 /// The device a CUPS queue becomes, with the PPD's papers. `description` is the spooler's name
-/// for the printer; empty, the PPD's nickname.
+/// for the printer; empty, the PPD's nickname. A paper without a printable area has unknown
+/// margins.
 pub fn printer_config(name: &str, description: &str, ppd: &Ppd) -> PlotterConfig {
     let papers: Vec<DevicePaper> = ppd
         .papers
         .iter()
         .map(|p| {
-            let margins = p.imageable.map_or([0.0; 4], |[llx, lly, urx, ury]| {
-                [llx / PT_PER_MM, lly / PT_PER_MM, (p.width - urx) / PT_PER_MM, (p.height - ury) / PT_PER_MM]
-            });
+            let margins =
+                p.imageable.map(|[llx, lly, urx, ury]| [llx / PT_PER_MM, lly / PT_PER_MM, (p.width - urx) / PT_PER_MM, (p.height - ury) / PT_PER_MM]);
             DevicePaper { name: p.name.clone(), width: p.width / PT_PER_MM, height: p.height / PT_PER_MM, margins }
         })
         .collect();
@@ -199,12 +204,12 @@ pub fn windows_config(name: &str, paper: (f64, f64), printable: (f64, f64, f64, 
     let standard = cadcraft_render::PAPER_SIZES.iter().find(|s| same(s));
     let default_name = standard.map_or_else(|| format!("Printer default ({short:.0} x {long:.0} mm)"), |s| s.name.to_string());
     // The sheet as the driver gives it: a landscape one is stored turned, with its margins.
-    let mut papers = vec![DevicePaper { name: default_name.clone(), width: w, height: h, margins }];
+    let mut papers = vec![DevicePaper { name: default_name.clone(), width: w, height: h, margins: Some(margins) }];
     papers.extend(cadcraft_render::PAPER_SIZES.iter().filter(|s| !same(s)).map(|s| DevicePaper {
         name: s.name.into(),
         width: s.width_mm,
         height: s.height_mm,
-        margins: s.margins_mm(),
+        margins: Some(s.margins_mm()),
     }));
     system_device(name, "", default_name, papers)
 }
@@ -266,6 +271,38 @@ impl Drop for CupsInFlight {
     }
 }
 
+/// The queues whose catalog was asked for, the one asked longest ago first: a listing asks the
+/// queues nobody asked (or asked longest ago) first, so slow or silent queues that take the whole
+/// time budget do not keep the later ones from ever being asked.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn catalog_asked() -> std::sync::MutexGuard<'static, std::collections::VecDeque<String>> {
+    use std::{
+        collections::VecDeque,
+        sync::{Mutex, PoisonError},
+    };
+    static ASKED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Note that the catalog of `name` is being asked for now, whatever the answer will be.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn note_catalog_asked(name: &str) {
+    let mut asked = catalog_asked();
+    asked.retain(|n| n != name);
+    if asked.len() == MAX_PRINTERS {
+        asked.pop_front();
+    }
+    asked.push_back(name.to_string());
+}
+
+/// `names` with the never asked first, then the one asked longest ago; equals keep their order.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn least_recently_asked_first(mut names: Vec<String>) -> Vec<String> {
+    let asked = catalog_asked();
+    names.sort_by_key(|name| asked.iter().position(|n| n == name).map_or(0, |i| i + 1));
+    names
+}
+
 /// A late catalog is useful on the next refresh. Keep only the most recent
 /// successful answer for each queue, never more queues than one printer list.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -273,6 +310,9 @@ struct CachedCatalog {
     name: String,
     received: std::time::Instant,
     ppd: Ppd,
+    /// Sheets (keyword and size) whose printable area the printer did not give while this answer
+    /// is kept: they are not asked again, so the sheets after them get their turn.
+    no_margins: Vec<(String, f64, f64)>,
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -295,6 +335,7 @@ impl CachedCatalog {
 
     fn save(name: &str, mut ppd: Ppd) {
         let mut entries = Self::entries();
+        let mut no_margins = Vec::new();
         // Catalogs arrive before margin probes, which may never finish. Match by
         // driver keyword and geometry, since the order and labels can change.
         if let Some(previous) = entries.iter().find(|e| e.name == name) {
@@ -307,17 +348,51 @@ impl CachedCatalog {
                     paper.imageable = old.imageable;
                 }
             }
+            no_margins = previous
+                .no_margins
+                .iter()
+                .filter(|(key, w, h)| ppd.papers.iter().any(|p| p.keyword == *key && (p.width, p.height) == (*w, *h)))
+                .cloned()
+                .collect();
         }
         entries.retain(|e| e.name != name);
         if entries.len() == MAX_PRINTERS {
             entries.pop_front();
         }
-        entries.push_back(Self { name: name.into(), received: std::time::Instant::now(), ppd });
+        entries.push_back(Self { name: name.into(), received: std::time::Instant::now(), ppd, no_margins });
+    }
+
+    /// The sheets of `name` whose printable area is still to be asked for.
+    fn sheets_to_measure(name: &str) -> Vec<PpdPaper> {
+        let entries = Self::entries();
+        let Some(entry) = entries.iter().find(|e| e.name == name) else { return Vec::new() };
+        let given_up = |p: &PpdPaper| entry.no_margins.iter().any(|(key, w, h)| *key == p.keyword && (*w, *h) == (p.width, p.height));
+        entry.ppd.papers.iter().filter(|p| p.imageable.is_none() && !given_up(p)).cloned().collect()
+    }
+
+    /// Keep what the printer said about the printable area of `sheet` (margins: left, bottom,
+    /// right, top): the area, or that it has none to give. The sheet is found by keyword and size,
+    /// as the answer may come after the catalog was replaced.
+    fn record_margins(name: &str, sheet: &PpdPaper, margins: Option<[f64; 4]>) {
+        let mut entries = Self::entries();
+        let Some(entry) = entries.iter_mut().find(|e| e.name == name) else { return };
+        match margins {
+            Some([l, b, r, t]) => {
+                if let Some(paper) =
+                    entry.ppd.papers.iter_mut().find(|p| p.keyword == sheet.keyword && (p.width, p.height) == (sheet.width, sheet.height))
+                {
+                    paper.imageable = Some([l, b, sheet.width - r, sheet.height - t]);
+                }
+            }
+            None => entry.no_margins.push((sheet.keyword.clone(), sheet.width, sheet.height)),
+        }
     }
 }
 
 /// Dispatch every catalog before margin work. Keep the queue claimed through both
-/// stages, including any call still in progress when the listing stops waiting.
+/// stages, including any call still in progress when the listing stops waiting. A queue with a
+/// catalog kept from an earlier listing goes straight to its margins, after the catalogs of the
+/// others; the catalogs are asked in the order of [`least_recently_asked_first`].
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 fn probe_driverless_queues<F, M>(
     queues: &[String],
@@ -340,7 +415,11 @@ where
     }
 
     let deadline = Instant::now() + budget;
-    let pending = Arc::new(Mutex::new(queues.iter().filter(|q| valid_queue(q).is_some()).cloned().map(Probe::Catalog).collect::<VecDeque<_>>()));
+    let (known, unknown): (Vec<String>, Vec<String>) =
+        queues.iter().filter(|q| valid_queue(q).is_some()).cloned().partition(|q| CachedCatalog::get(q).is_some());
+    let mut tasks: VecDeque<Probe> = least_recently_asked_first(unknown).into_iter().map(Probe::Catalog).collect();
+    tasks.extend(known.iter().filter_map(|q| CupsInFlight::claim(q)).map(Probe::Margins));
+    let pending = Arc::new(Mutex::new(tasks));
     let fetch_catalog = Arc::new(fetch_catalog);
     let fetch_margin = Arc::new(fetch_margin);
     // The last sender dropping wakes the caller if all workers finish early.
@@ -357,6 +436,7 @@ where
                 match next {
                     Some(Probe::Catalog(name)) => {
                         let Some(guard) = CupsInFlight::claim(&name) else { continue };
+                        note_catalog_asked(&name);
                         let ppd = catalog_papers(fetch_catalog(&name));
                         if !ppd.papers.is_empty() {
                             CachedCatalog::save(&name, ppd);
@@ -368,17 +448,14 @@ where
                     }
                     Some(Probe::Margins(guard)) => {
                         let name = &guard.key;
-                        let Some(ppd) = CachedCatalog::get(name) else { continue };
-                        for (index, p) in ppd.papers.iter().enumerate() {
+                        // Only the sheets neither measured nor given up on while the catalog is
+                        // kept, so each listing goes on where the last one ran out of time.
+                        for sheet in CachedCatalog::sheets_to_measure(name) {
                             if Instant::now() >= deadline {
                                 break;
                             }
-                            if let Some([l, b, r, t]) = fetch_margin(name, &p.keyword, p.width, p.height)
-                                && let Some(entry) = CachedCatalog::entries().iter_mut().find(|e| e.name == *name)
-                                && let Some(sheet) = entry.ppd.papers.get_mut(index)
-                            {
-                                sheet.imageable = Some([l, b, p.width - r, p.height - t]);
-                            }
+                            let margins = fetch_margin(name, &sheet.keyword, sheet.width, sheet.height);
+                            CachedCatalog::record_margins(name, &sheet, margins);
                         }
                     }
                     None => break,
@@ -631,31 +708,106 @@ mod tests {
         );
         assert!(queues.iter().all(|q| results[q].papers.len() == 1));
         assert_eq!(&calls.lock().unwrap()[..2], &queues);
+
+        // Queues not asked yet come before the ones that took the time.
+        {
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
+            let queues = ["RotateA".to_string(), "RotateB".to_string(), "RotateC".to_string()];
+            let mut first_asked = Vec::new();
+            for _ in 0..queues.len() {
+                let (release, gate) = mpsc::channel::<()>();
+                let gate = Mutex::new(gate);
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let log = Arc::clone(&asked);
+                // One worker, held in the first queue's catalog, which answers nothing.
+                probe_driverless_queues(
+                    &queues,
+                    Duration::from_millis(300),
+                    1,
+                    move |name| {
+                        log.lock().unwrap().push(name.to_string());
+                        let _ = gate.lock().unwrap().recv();
+                        craft_print::cups::MediaCatalog::default()
+                    },
+                    |_, _, _, _| None,
+                );
+                let name = asked.lock().unwrap().first().cloned().expect("a queue was asked");
+                release.send(()).unwrap();
+                let start = Instant::now();
+                while CupsInFlight::claim(&name).is_none() {
+                    assert!(start.elapsed() < Duration::from_secs(5), "{name} never ended");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                first_asked.push(name);
+            }
+            first_asked.sort();
+            assert_eq!(first_asked, queues, "each listing asked another queue first");
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn refresh_keeps_printable_areas_only_for_unchanged_sheets() {
-        let queues = ["RefreshMargins".to_string()];
-        let refresh = |media: &'static str, margins: Option<[f64; 4]>| {
-            let mut found = probe_driverless_queues(
-                &queues,
-                std::time::Duration::from_secs(5),
-                1,
-                move |_| craft_print::cups::parse_ppd_media(media),
-                move |_, _, _, _| margins,
-            );
-            found.remove(&queues[0]).unwrap()
-        };
-        let first = refresh("*PaperDimension A: 600 800\n*PaperDimension B: 600 800\n*PaperDimension C: 600 800", Some([10., 20., 30., 40.]));
-        let area = first.papers[0].imageable.unwrap();
-        // Reorder and relabel A, resize B and C on different axes and add a same-size D.
-        let next =
-            refresh("*PaperDimension D: 600 800\n*PaperDimension A/New label: 600 800\n*PaperDimension B: 610 800\n*PaperDimension C: 600 810", None);
+        use std::sync::{Arc, Mutex};
+        let name = "RefreshMargins";
+        let queues = [name.to_string()];
+        let first = probe_driverless_queues(
+            &queues,
+            std::time::Duration::from_secs(5),
+            1,
+            |_| craft_print::cups::parse_ppd_media("*PaperDimension A: 600 800\n*PaperDimension B: 600 800\n*PaperDimension C: 600 800"),
+            |_, _, _, _| Some([10., 20., 30., 40.]),
+        );
+        let area = first[name].papers[0].imageable.unwrap();
+        // A newer catalog: A reordered and relabelled, B and C resized on different axes, and a
+        // same-size D added.
+        let media = "*PaperDimension D: 600 800\n*PaperDimension A/New label: 600 800\n*PaperDimension B: 610 800\n*PaperDimension C: 600 810";
+        CachedCatalog::save(name, catalog_papers(craft_print::cups::parse_ppd_media(media)));
+        let next = CachedCatalog::get(name).unwrap();
         assert_eq!(next.papers.iter().filter(|p| p.imageable.is_some()).count(), 1);
         assert!(next.papers.iter().any(|p| p.keyword == "A" && p.imageable == Some(area)));
-        let measured = refresh("*PaperDimension A: 600 800", Some([0.; 4]));
-        assert_ne!(measured.papers[0].imageable.unwrap(), area);
+        // A listing asks for the sheets without an area only.
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let found = probe_driverless_queues(
+            &queues,
+            std::time::Duration::from_secs(5),
+            1,
+            |_| panic!("a kept catalog is not asked again"),
+            move |_, key, _, _| {
+                log.lock().unwrap().push(key.to_string());
+                Some([1.; 4])
+            },
+        );
+        assert_eq!(*asked.lock().unwrap(), ["D", "B", "C"]);
+        assert!(found[name].papers.iter().all(|p| p.imageable.is_some()));
+        assert!(found[name].papers.iter().any(|p| p.keyword == "A" && p.imageable == Some(area)));
+
+        // A sheet the printer gave no printable area for is not asked again, so the sheets after it get their turn.
+        {
+            let name = "SilentSheet";
+            let queues = [name.to_string()];
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let list = || {
+                let log = Arc::clone(&asked);
+                probe_driverless_queues(
+                    &queues,
+                    std::time::Duration::from_secs(5),
+                    1,
+                    |_| craft_print::cups::parse_ppd_media("*PaperDimension A: 600 800\n*PaperDimension B: 600 900"),
+                    move |_, key, _, _| {
+                        log.lock().unwrap().push(key.to_string());
+                        (key == "B").then_some([1.; 4])
+                    },
+                )
+            };
+            let first = list();
+            assert_eq!(first[name].papers.iter().map(|p| p.imageable.is_some()).collect::<Vec<_>>(), [false, true]);
+            let second = list();
+            assert_eq!(*asked.lock().unwrap(), ["A", "B"], "the second listing asks for nothing again");
+            assert_eq!(second[name].papers[0].imageable, None);
+        }
     }
 
     #[cfg(unix)]
@@ -698,6 +850,39 @@ mod tests {
             let job = queue_papers_for_job(name, |_| None, |_| panic!("fresh catalog queried again")).unwrap();
             assert_eq!(ppd_keyword(&job, "A4"), Some("A4"));
         }
+
+        // A catalog that came after the listing gets its printable areas at the next listing, without being asked again.
+        {
+            let name = "SlowCatalogMargins";
+            let queues = [name.to_string()];
+            let (release, gate) = mpsc::channel::<()>();
+            let gate = Mutex::new(gate);
+            let first = probe_driverless_queues(
+                &queues,
+                Duration::from_millis(100),
+                1,
+                move |_| {
+                    let _ = gate.lock().unwrap().recv();
+                    craft_print::cups::parse_ppd_media("*PaperDimension A4: 595 842")
+                },
+                |_, _, _, _| Some([1.; 4]),
+            );
+            assert!(!first.contains_key(name), "the catalog answers after the listing");
+            release.send(()).unwrap();
+            let start = Instant::now();
+            while CupsInFlight::claim(name).is_none() {
+                assert!(start.elapsed() < Duration::from_secs(5), "the late catalog never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let next = probe_driverless_queues(
+                &queues,
+                Duration::from_secs(5),
+                1,
+                |_| panic!("a kept catalog is not asked again"),
+                |_, _, _, _| Some([1.; 4]),
+            );
+            assert!(next[name].papers.iter().all(|p| p.imageable.is_some()), "{:?}", next[name]);
+        }
     }
 
     #[test]
@@ -722,7 +907,7 @@ mod tests {
         let dev = printer_config("TabQueue", "", &ppd);
         assert_eq!(dev.default_paper, "Saved A4");
         let a4 = dev.paper("Saved A4").unwrap();
-        assert!(a4.margins.iter().all(|m| (m - 5.0).abs() < 0.05), "{:?}", a4.margins);
+        assert!(a4.margins.is_some_and(|m| m.iter().all(|m| (m - 5.0).abs() < 0.05)), "{:?}", a4.margins);
     }
 
     #[cfg(unix)]
@@ -809,9 +994,9 @@ mod tests {
         assert_eq!(listed.len(), 5);
         assert!(listed[0].paper("A4").is_some(), "local PPD queue listed with papers");
         let awake_a4 = listed[1].paper("A4").unwrap();
-        assert!(awake_a4.margins.iter().all(|m| (m - 5.0).abs() < 0.05), "awake margins: {:?}", awake_a4.margins);
+        assert!(awake_a4.margins.is_some_and(|m| m.iter().all(|m| (m - 5.0).abs() < 0.05)), "awake margins: {:?}", awake_a4.margins);
         let slow_margin_a4 = listed[2].paper("A4").unwrap();
-        assert_eq!(slow_margin_a4.margins, [0.0; 4], "slow margin keeps catalog paper unmeasured");
+        assert_eq!(slow_margin_a4.margins, None, "slow margin keeps catalog paper unmeasured");
         assert!(listed[3].papers.is_empty() && listed[4].papers.is_empty(), "sleeping queues timed out without blocking");
 
         // A second listing while DriverlessAsleep1 is still stuck does not spawn a duplicate probe.
@@ -864,7 +1049,7 @@ mod tests {
         let p = dev.paper(&dev.default_paper).unwrap();
         assert!(p.width < p.height, "stored portrait: {p:?}");
         // Turned back to the sheet the driver gave, the margins are where the driver put them.
-        let [ml, mb, mr, mt] = p.margins;
+        let [ml, mb, mr, mt] = p.margins.unwrap();
         let turned = [mt, ml, mb, mr];
         let given = [l, b, r, t].map(|v| v / PT_PER_MM);
         assert!(turned.iter().zip(given).all(|(a, g)| (a - g).abs() < 0.01), "{turned:?} vs {given:?}");
@@ -904,8 +1089,8 @@ mod tests {
         assert_eq!(dev.default_paper, "A4");
         let a4 = dev.paper("A4").unwrap();
         assert!((a4.width - 209.9).abs() < 0.1 && (a4.height - 297.0).abs() < 0.1, "{a4:?}");
-        assert!(a4.margins.iter().all(|m| (m - 5.0).abs() < 0.05), "{:?}", a4.margins);
-        assert_eq!(dev.paper("US Letter (borderless)").unwrap().margins, [0.0; 4]);
+        assert!(a4.margins.is_some_and(|m| m.iter().all(|m| (m - 5.0).abs() < 0.05)), "{:?}", a4.margins);
+        assert_eq!(dev.paper("US Letter (borderless)").unwrap().margins, Some([0.0; 4]), "a PPD paper without a printable area has none");
         // The spooler's own name for the printer wins over the PPD's.
         assert_eq!(printer_config("Office_T120", "Plotter, 2nd floor", &ppd).description, "Plotter, 2nd floor");
     }
@@ -919,7 +1104,7 @@ mod tests {
         let a4_name = cadcraft_render::paper_size("A4").unwrap().name;
         assert_eq!(dev.default_paper, a4_name);
         let a4 = dev.paper(a4_name).unwrap();
-        let [l, b, r, t] = a4.margins;
+        let [l, b, r, t] = a4.margins.unwrap();
         assert!((l - 6.35).abs() < 0.01 && (r - 6.35).abs() < 0.01, "{:?}", a4.margins);
         assert!((t - 4.233).abs() < 0.01 && (b - 4.233).abs() < 0.01, "{:?}", a4.margins);
         assert_eq!(dev.papers.iter().filter(|p| p.name == a4_name).count(), 1, "the standard A4 is not listed twice");
@@ -929,7 +1114,7 @@ mod tests {
         let label = odd.paper(&odd.default_paper).unwrap();
         assert!(cadcraft_render::paper_size(&label.name).is_none(), "{}", label.name);
         assert!((label.width - 101.6).abs() < 0.1 && (label.height - 152.4).abs() < 0.1, "{label:?}");
-        assert_eq!(label.margins, [0.0; 4]);
+        assert_eq!(label.margins, Some([0.0; 4]));
     }
 
     #[test]
