@@ -11,6 +11,23 @@ use super::{
 use crate::cmd::modify::Erased;
 use crate::cmd::own_undo::{REFUSED, Watch};
 
+/// The pair of arcs (biarc) from `p0` along `t0` to `p1` along `t1` (unit tangents) that meet with
+/// the same tangent: the point where they meet and the bulge of each.
+pub(super) fn biarc(p0: Vec2, t0: Vec2, p1: Vec2, t1: Vec2) -> (Vec2, f64, f64) {
+    let v = p1 - p0;
+    let tsum = t0 + t1;
+    let denom = 2.0 * (1.0 - t0.dot(t1));
+    let d = if denom.abs() < 1e-12 {
+        let vt = v.dot(t1);
+        if vt.abs() < 1e-12 { v.len() / 2.0 } else { v.len2() / (4.0 * vt) }
+    } else {
+        let vt = v.dot(tsum);
+        (-vt + (vt * vt + denom * v.len2()).max(0.0).sqrt()) / denom
+    };
+    let pm = (p0 + t0 * d + p1 - t1 * d) / 2.0;
+    (pm, curves::bulge_from_tangent(p0, pm, t0), -curves::bulge_from_tangent(p1, pm, -t1))
+}
+
 /// Fit curve: a tangent-continuous pair of arcs (biarc) per segment through every vertex,
 /// following the tangent directions given per vertex (Edit vertex Tangent).
 pub(crate) fn fit_vertices(vs: &[PolyVertex], closed: bool, tans: &[Option<Vec2>]) -> Vec<PolyVertex> {
@@ -52,21 +69,7 @@ pub(crate) fn fit_vertices(vs: &[PolyVertex], closed: bool, tans: &[Option<Vec2>
     for i in 0..count {
         let p0 = at(i);
         let p1 = at((i + 1) % n);
-        let t0 = tan_at(i);
-        let t1 = tan_at((i + 1) % n);
-        let v = p1 - p0;
-        let tsum = t0 + t1;
-        let denom = 2.0 * (1.0 - t0.dot(t1));
-        let d = if denom.abs() < 1e-12 {
-            let vt = v.dot(t1);
-            if vt.abs() < 1e-12 { v.len() / 2.0 } else { v.len2() / (4.0 * vt) }
-        } else {
-            let vt = v.dot(tsum);
-            (-vt + (vt * vt + denom * v.len2()).max(0.0).sqrt()) / denom
-        };
-        let pm = (p0 + t0 * d + p1 - t1 * d) / 2.0;
-        let b1 = curves::bulge_from_tangent(p0, pm, t0);
-        let b2 = -curves::bulge_from_tangent(p1, pm, -t1);
+        let (pm, b1, b2) = biarc(p0, tan_at(i), p1, tan_at((i + 1) % n));
         let w = vs.get(i).copied().unwrap_or_default();
         out.push(PolyVertex { p: p0, bulge: if b1.is_finite() { b1 } else { 0.0 }, start_width: w.start_width, end_width: w.end_width });
         out.push(PolyVertex { p: pm, bulge: if b2.is_finite() { b2 } else { 0.0 }, start_width: w.end_width, end_width: w.end_width });
@@ -141,6 +144,22 @@ fn taper_spline_widths(vertices: &mut [PolyVertex], start: f64, end: f64) {
         vertices[i].end_width = next;
         width = next;
     }
+}
+
+/// Only another object in the edited curve's space can be a Join partner.
+pub(super) fn join_partners(d: &Drawing, h: Handle, picked: &[Handle]) -> Vec<Handle> {
+    let store = d.space_of(h).and_then(|space| d.space(&space));
+    picked.iter().copied().filter(|o| *o != h && store.is_some_and(|s| s.contains(*o))).collect()
+}
+
+/// A selection from another tab alone still gets the space error: a set given at a Join prompt, or
+/// the current selection SPLINEDIT's JSON Join takes without `handles2`.
+pub(super) fn join_selection(d: &Drawing, h: Handle, picked: &[Handle]) -> Result<Vec<Handle>> {
+    let partners = join_partners(d, h, picked);
+    if partners.is_empty() {
+        crate::cmd::modify::check_join_space(d, std::iter::once(&h).chain(picked))?;
+    }
+    Ok(partners)
 }
 
 /// Join connected lines/arcs/open polylines onto the ends of polyline `h` (kept in place).
@@ -560,8 +579,21 @@ pub(crate) fn polylines(s: &Session, hs: &[Handle]) -> HashMap<Handle, LwPolylin
 /// Apply option `opt` to each of `hs`, up to the first that refuses it. The dimensions on their
 /// arcs go along.
 pub(super) fn pedit_each(s: &mut Session, hs: &[Handle], opt: &str, p: &Value) -> Result<Vec<Value>> {
+    // Check the whole JSON selection before even the first line or arc is converted.
+    let others = if matches!(opt, "join" | "j") {
+        let others = p
+            .get("handles2")
+            .or_else(|| p.get("join"))
+            .and_then(Value::as_array)
+            .map(|a| crate::cmd::distinct(a.iter().filter_map(curves::handle_value)))
+            .unwrap_or_default();
+        crate::cmd::modify::check_join_space(s.doc()?, hs.iter().chain(&others))?;
+        others
+    } else {
+        Vec::new()
+    };
     let was = polylines(s, hs);
-    let done = hs.iter().map(|h| pedit_apply(s, *h, opt, p)).collect();
+    let done = hs.iter().map(|h| pedit_apply(s, *h, opt, p, &others)).collect();
     // Break moved the dimensions to its pieces, and Join to the joined polyline.
     if !(matches!(opt, "join" | "j") || matches!(opt, "vertex" | "e") && str_param(p, "action") == Some("break")) {
         crate::assoc::follow_step(s, &was, matches!(opt, "reverse" | "r"))?;
@@ -569,7 +601,7 @@ pub(super) fn pedit_each(s: &mut Session, hs: &[Handle], opt: &str, p: &Value) -
     done
 }
 
-fn pedit_apply(s: &mut Session, h: Handle, opt: &str, p: &Value) -> Result<Value> {
+fn pedit_apply(s: &mut Session, h: Handle, opt: &str, p: &Value, others: &[Handle]) -> Result<Value> {
     let e = curves::entity(s, h)?;
     if curves::is_locked(s, h) {
         return Err(other("The object is on a locked layer."));
@@ -607,13 +639,7 @@ fn pedit_apply(s: &mut Session, h: Handle, opt: &str, p: &Value) -> Result<Value
                 Some(v) => v.as_str().and_then(JoinType::named).ok_or_else(|| bad("pedit", "`joinType` must be extend, add or both"))?,
             };
             set_polyline(s, h, pl, normal)?;
-            let others: Vec<Handle> = p
-                .get("handles2")
-                .or_else(|| p.get("join"))
-                .and_then(Value::as_array)
-                .map(|a| crate::cmd::distinct(a.iter().filter_map(curves::handle_value)))
-                .unwrap_or_default();
-            let n = pedit_join(s, h, &others, f64_or(p, "fuzz", 0.0), kind, true)?.len();
+            let n = pedit_join(s, h, others, f64_or(p, "fuzz", 0.0), kind, true)?.len();
             return Ok(json!({ "handle": h.hex(), "joined": n }));
         }
         "vertex" | "e" => {
@@ -668,11 +694,20 @@ fn pedit_apply(s: &mut Session, h: Handle, opt: &str, p: &Value) -> Result<Value
 }
 
 pub(super) fn run_pedit(s: &mut Session, p: &Value) -> Result<Value> {
-    let hs = targets(s, p)?;
+    let mut hs = targets(s, p)?;
     if hs.is_empty() {
         return Err(bad("pedit", "`handle` is required"));
     }
     let opt = str_param(p, "option").ok_or_else(|| bad("pedit", "`option` is required"))?.to_ascii_lowercase();
+    // A selection can span spaces: Join edits what it holds of the current one, if anything.
+    if matches!(opt.as_str(), "join" | "j") && ["handle", "handles"].iter().all(|k| p.get(*k).is_none_or(Value::is_null)) {
+        let space = s.space();
+        let d = s.doc()?;
+        let here: Vec<Handle> = hs.iter().copied().filter(|h| d.space(&space).is_some_and(|store| store.contains(*h))).collect();
+        if !here.is_empty() {
+            hs = here;
+        }
+    }
     let mut out = pedit_each(s, &hs, &opt, p)?;
     Ok(if out.len() == 1 { out.pop().unwrap_or(Value::Null) } else { json!({ "results": out }) })
 }
@@ -1173,7 +1208,7 @@ impl Interactive for PeditM {
                 let precision = spline_precision(&i)?;
                 let e = curves::entity(s, h)?;
                 let EntityKind::Spline(sp) = &e.kind else { return Err(other("Object selected is not a spline.")) };
-                let pl = super::splinedit::spline_to_poly(sp, precision);
+                let pl = super::splinedit::spline_to_poly(sp, precision, super::spline_arcs::wanted(s));
                 self.original = Some(pl.vertices.clone());
                 // The menu's Undo restores this kind, including the spline the conversion replaced.
                 self.snapshot(s);
@@ -1314,12 +1349,25 @@ impl Interactive for PeditM {
                 }
                 SelOutcome::Done(hs) => {
                     let h = self.h.ok_or_else(|| other("No polyline."))?;
+                    let hs = match join_selection(s.doc()?, h, &hs) {
+                        Ok(hs) => hs,
+                        Err(err) => {
+                            self.join = SelectPhase::default();
+                            self.phase = PPhase::Main;
+                            s.set_selection(vec![h]);
+                            return Err(err);
+                        }
+                    };
                     let before = self.history.len();
                     self.snapshot_joining(s, &hs);
                     let joined = match pedit_join(s, h, &hs, 0.0, JoinType::default(), true) {
                         Ok(joined) => joined,
                         Err(e) => {
                             self.history.truncate(before);
+                            // Back to the options: the same picks would only be refused again.
+                            self.join = SelectPhase::default();
+                            self.phase = PPhase::Main;
+                            s.set_selection(vec![h]);
                             return Err(e);
                         }
                     };

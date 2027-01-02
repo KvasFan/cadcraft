@@ -28,7 +28,7 @@ pub enum PickMode {
     Points,
     /// Two opposite corners of a rectangular custom-pattern tile.
     TileRect,
-    /// Closed boundary objects.
+    /// Objects that close boundaries alone or together.
     Objects,
     /// One point: the pattern origin.
     Origin,
@@ -41,8 +41,10 @@ pub enum PickMode {
 pub struct HatchPicks {
     pub mode: PickMode,
     pub points: Vec<Vec2>,
-    /// Closed boundary objects (Objects) or hatches (Hatch).
+    /// Boundary objects (Objects) or hatches (Hatch).
     pub handles: Vec<Handle>,
+    /// Object outlines shown in the interactive preview, for checking a later dialog submission.
+    pub object_loops: Vec<HatchLoop>,
     /// The pattern origin (Origin).
     pub origin: Option<Vec2>,
     /// Corners picked at "Pick internal point" (a figure's vertices, three or more), in pick
@@ -135,7 +137,7 @@ impl HatchPickM {
             })
             .sum()
     }
-    fn keep(&self, s: &mut Session, mode: PickMode) {
+    fn keep(&self, s: &mut Session, mode: PickMode) -> Result<()> {
         let mut out = HatchPicks { mode, ..HatchPicks::default() };
         for p in &self.picks {
             match p {
@@ -148,15 +150,18 @@ impl HatchPickM {
         if out.corners.len() < 3 {
             out.corners.clear();
         }
-        // Kept: closed objects and the curves that close a boundary together, not a stray line.
-        if let Ok(kept) = s.doc().and_then(|d| boundary_objects_kept(d, &out.handles)) {
-            let left = out.handles.iter().filter(|h| !kept.contains(h)).count();
+        if mode == PickMode::Objects {
+            // Kept: closed objects and the curves that close a boundary together, not a stray line.
+            let kept = boundary_objects_kept(s.doc()?, &out.handles)?;
+            let left = out.handles.len() - kept.len();
             out.handles = kept;
+            out.object_loops.clone_from(&self.object_loops);
             if left > 0 {
                 s.echo(format!("{left} selected object(s) close no boundary and are left out"));
             }
         }
         s.hatch_picks = Some(out);
+        Ok(())
     }
     fn objects(&self) -> Vec<Handle> {
         self.picks
@@ -232,7 +237,7 @@ impl Interactive for HatchPickM {
                 {
                     s.echo(e.to_string());
                 }
-                self.keep(s, mode);
+                self.keep(s, mode)?;
                 Ok(Step::Done)
             }
             (PickMode::Points, Input::Point(q)) => {
@@ -262,7 +267,7 @@ impl Interactive for HatchPickM {
                     self.picks.push(Pick::Point(q, Vec::new()));
                 }
                 if self.count() >= 2 {
-                    self.keep(s, mode);
+                    self.keep(s, mode)?;
                     Ok(Step::Done)
                 } else {
                     Ok(Step::Continue)
@@ -272,27 +277,46 @@ impl Interactive for HatchPickM {
                 let picked: HashSet<Handle> = self.objects().into_iter().collect();
                 // Closed objects, and open curves that may close a boundary with other picks. Each
                 // kind has its own limit, so many LINEs leave the room closed objects need.
-                let taken: Vec<Handle> = {
+                // What the limits refuse is counted apart from the objects that cannot bound a hatch.
+                let (taken, others, open_left_out, closed_left_out) = {
                     let d = s.doc()?;
                     let open_before = picked.iter().filter(|h| d.entity(**h).is_some_and(|e| counts_as_open(d, e))).count();
                     let mut room = [MAX_PICKS.saturating_sub(picked.len() - open_before), MAX_OPEN_CURVES.saturating_sub(open_before)];
+                    let mut seen: HashSet<Handle> = picked.clone();
                     let mut taken = Vec::new();
-                    for h in &hs {
-                        let Some(e) = d.entity(*h).filter(|e| !picked.contains(h) && boundary_object(d, e)) else { continue };
+                    let (mut others, mut open_left_out, mut closed_left_out) = (0, 0, 0);
+                    for h in hs.iter().filter(|h| seen.insert(**h)) {
+                        let Some(e) = d.entity(*h).filter(|e| boundary_object(d, e)) else {
+                            others += 1;
+                            continue;
+                        };
+                        let is_open = counts_as_open(d, e);
                         let [closed_room, open_room] = &mut room;
-                        let room = if counts_as_open(d, e) { open_room } else { closed_room };
+                        let room = if is_open { open_room } else { closed_room };
                         if *room > 0 {
                             *room -= 1;
                             taken.push(*h);
+                        } else if is_open {
+                            open_left_out += 1;
+                        } else {
+                            closed_left_out += 1;
                         }
                     }
-                    taken
+                    (taken, others, open_left_out, closed_left_out)
                 };
-                let kept: HashSet<Handle> = taken.iter().copied().collect();
-                let others = hs.iter().filter(|h| !kept.contains(h) && !picked.contains(h)).count();
                 if !taken.is_empty() {
                     self.picks.push(Pick::Objects(taken.clone()));
-                    self.retrace(s)?;
+                    if let Err(e) = self.retrace(s) {
+                        self.picks.pop();
+                        s.echo(e.to_string());
+                        return Ok(Step::Continue);
+                    }
+                }
+                if open_left_out > 0 {
+                    s.echo(format!("At most {MAX_OPEN_CURVES} open curves trace boundaries together; {open_left_out} more are left out."));
+                }
+                if closed_left_out > 0 {
+                    s.echo(format!("At most {MAX_PICKS} closed objects are picked; {closed_left_out} more are left out."));
                 }
                 let loops = self.object_loops.len();
                 s.echo(match (others, loops) {

@@ -3,7 +3,7 @@
 //! picks go through HATCHPICK, and OK runs one HATCH, GRADIENT or HATCHEDIT call.
 
 use cadcraft_color::Color;
-use cadcraft_doc::{Drawing, EntityKind, Handle, Space};
+use cadcraft_doc::{Drawing, EntityKind, Handle, HatchLoop, Space};
 use cadcraft_engine::{HatchPicks, PickMode};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
@@ -67,6 +67,8 @@ pub struct HatchDlgState {
     pub handles: Vec<Handle>,
     /// Boundaries picked corner by corner (a figure's vertices), one polygon per pick session.
     pub corners: Vec<Vec<[f64; 2]>>,
+    /// Object outlines shown while picking, before running the combined boundary request.
+    object_loops: Vec<HatchLoop>,
     /// The loops of the first edited hatch; geometry edits require exactly one hatch.
     pub loop_outer: Vec<bool>,
     /// Zero-based loop numbers to remove on OK.
@@ -190,6 +192,7 @@ pub fn create_state(d: &Drawing, uid: u64, gradient: bool) -> HatchDlgState {
         points: Vec::new(),
         corners: Vec::new(),
         handles: Vec::new(),
+        object_loops: Vec::new(),
         loop_outer: Vec::new(),
         remove_loops: Vec::new(),
         picking: None,
@@ -370,10 +373,14 @@ pub fn merge_picks(st: &mut HatchDlgState, picks: HatchPicks) {
             if picks.corners.len() >= 3 {
                 st.corners.push(picks.corners.iter().map(|q| [q.x, q.y]).collect());
             }
+            let before = st.handles.len();
             for h in picks.handles {
                 if !st.handles.contains(&h) {
                     st.handles.push(h);
                 }
+            }
+            if st.handles.len() > before {
+                st.object_loops.extend(picks.object_loops);
             }
         }
         PickMode::Origin => {
@@ -385,6 +392,35 @@ pub fn merge_picks(st: &mut HatchDlgState, picks: HatchPicks) {
         PickMode::Hatch => {}
     }
     st.error = None;
+}
+
+fn check_staged_picks(st: &HatchDlgState, s: &cadcraft_engine::Session, p: &Value) -> Result<(), String> {
+    if st.object_loops.is_empty() {
+        return Ok(());
+    }
+    let state = s.state().map_err(|e| e.to_string())?;
+    if state.uid != st.uid || state.edit_space() != st.space {
+        return Err(crate::tl!("The boundary picks belong to another drawing or space.").to_owned());
+    }
+    cadcraft_engine::check_hatch_dialog_picks(s, p, !st.edit.is_empty(), &st.object_loops).map_err(|e| e.to_string())
+}
+
+fn stage_picks(st: &mut HatchDlgState, s: &cadcraft_engine::Session, picks: HatchPicks) {
+    let check = !picks.handles.is_empty() || (!st.edit.is_empty() && !(picks.points.is_empty() && picks.corners.is_empty()));
+    let (points, corners, handles, loops) = (st.points.len(), st.corners.len(), st.handles.len(), st.object_loops.len());
+    merge_picks(st, picks);
+    if check && !st.object_loops.is_empty() {
+        let params = if st.edit.is_empty() { Some(json!({ "handles": hexes(&st.handles) })) } else { ok_call(st).map(|(_, p)| p) };
+        if let Some(p) = params
+            && let Err(e) = check_staged_picks(st, s, &p)
+        {
+            st.points.truncate(points);
+            st.corners.truncate(corners);
+            st.handles.truncate(handles);
+            st.object_loops.truncate(loops);
+            st.error = Some(e);
+        }
+    }
 }
 
 /// Whether typed or menu HATCH and GRADIENT open the dialog (HPDLGMODE, default 1).
@@ -400,7 +436,7 @@ pub fn open_create(app: &mut CadApp, gradient: bool) {
     // Objects selected first (PICKFIRST) are the boundary: a figure drawn as LINEs included, so
     // OK hatches it without picking it again.
     if app.session.settings.pickfirst {
-        dlg.handles = cadcraft_engine::hatch_boundary_objects(&st.doc, &st.shown_selection());
+        (dlg.handles, dlg.object_loops) = cadcraft_engine::hatch_boundary_objects(&st.doc, &st.shown_selection());
     }
     app.hatch_dlg = Some(dlg);
     app.ui.dialog = Some("hatch".into());
@@ -500,7 +536,7 @@ pub fn resume(app: &mut CadApp) {
                 }
             }
         } else {
-            merge_picks(&mut st, p);
+            stage_picks(&mut st, &app.session, p);
         }
     }
     app.hatch_dlg = Some(st);
@@ -515,6 +551,12 @@ pub fn ok(app: &mut CadApp) -> bool {
         app.hatch_dlg = None;
         return true;
     };
+    if let Some(st) = app.hatch_dlg.as_mut()
+        && let Err(e) = check_staged_picks(st, &app.session, &p)
+    {
+        st.error = Some(e);
+        return false;
+    }
     let authored = p["pattern"].as_str().zip(p["patternText"].as_str()).map(|(n, t)| (n.to_owned(), t.to_owned()));
     match app.run(cmd, p) {
         Ok(_) => {
@@ -862,6 +904,8 @@ fn options_ui(ui: &mut egui::Ui, st: &mut HatchDlgState, action: &mut Action) {
                 st.points.clear();
                 st.corners.clear();
                 st.handles.clear();
+                st.object_loops.clear();
+                st.error = None;
             }
         });
         if !st.edit.is_empty() {

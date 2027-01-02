@@ -6,13 +6,13 @@ use std::collections::HashSet;
 
 use cadcraft_color::Color;
 use cadcraft_doc::{BlockBoundsCache, Drawing, EntityKind, Gradient, Handle, Hatch, HatchLoop, entity_bounds_cached};
-use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, Vec3, point_in_polygon};
+use cadcraft_geom::{PolyVertex, Polyline, Vec2, Vec3, bulge_to_arc, point_in_polygon};
 use serde_json::{Value, json};
 
-use super::assoc::{detach, same_shape};
+use super::assoc::detach;
 use super::{
-    GRADIENT_NAMES, ORIGIN_KW, OriginMode, boundary_loops, boundary_object, closed_loop, counts_as_open, dedup_loops, gradient_name, island_style,
-    joined_vertices, loops_at, same_joined,
+    GRADIENT_NAMES, LOOP_EPS, ORIGIN_KW, OriginMode, boundary_loops, boundary_object, boundary_objects_kept, closed_loop, counts_as_open,
+    dedup_loops, gradient_name, island_style, joined_vertices, loops_at, same_joined, same_vertices_within,
 };
 use crate::cmd::helpers::lwpoly;
 use crate::cmd::{bad, bool_or, point_param, points_param, size_param, str_param, targets};
@@ -102,7 +102,123 @@ fn outline(l: &HatchLoop) -> Vec<Vec2> {
     Polyline { vertices: l.vertices.clone(), closed: true }.tessellate(1e-3)
 }
 
-/// Link the loops of `h` to closed objects of the same shape: the `boundary` objects when given,
+/// Most pairs of edges compared to match one loop with one object. Longer outlines match only when
+/// their vertices do.
+const MAX_OUTLINE_WORK: usize = 50_000_000;
+
+/// The part of the segment from `a` to `b` that runs within `eps` of the edge from `c` to `d`, as a
+/// range of 0 to 1.
+fn part_along(a: Vec2, b: Vec2, c: Vec2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    let len = c.dist(d);
+    if len <= 0.0 {
+        return None;
+    }
+    let u = (d - c) / len;
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for (from, to, min, max) in [((a - c).dot(u), (b - c).dot(u), -eps, len + eps), (u.cross(a - c), u.cross(b - c), -eps, eps)] {
+        let step = to - from;
+        if step == 0.0 {
+            if from < min || from > max {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((min - from) / step, (max - from) / step);
+        lo = lo.max(t0.min(t1));
+        hi = hi.min(t0.max(t1));
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Whether every edge of the closed outline `a` runs along edges of `b`, within `eps`.
+fn runs_along(a: &[Vec2], b: &[Vec2], eps: f64) -> bool {
+    let edges = |poly: &[Vec2]| -> Vec<(Vec2, Vec2)> { poly.iter().zip(poly.iter().cycle().skip(1)).map(|(p, q)| (*p, *q)).collect() };
+    let along = edges(b);
+    edges(a).into_iter().all(|(p, q)| {
+        let mut parts: Vec<(f64, f64)> = along.iter().filter_map(|&(c, d)| part_along(p, q, c, d, eps)).collect();
+        parts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut reached = 0.0_f64;
+        for (lo, hi) in parts {
+            if lo > reached {
+                break;
+            }
+            reached = reached.max(hi);
+        }
+        reached >= 1.0
+    })
+}
+
+/// Whether the closed outlines `a` and `b` are equally long and enclose the same area, as far as
+/// moving their points by `eps` can tell. An outline that goes over some of its edges again fills
+/// otherwise. Both are needed: many short edges leave the lengths a wide margin, and turns in
+/// opposite directions can cancel out in the area.
+fn same_measure(a: &[Vec2], b: &[Vec2], eps: f64) -> bool {
+    let from = a.first().copied().unwrap_or_default();
+    let measure = |poly: &[Vec2]| {
+        poly.iter()
+            .zip(poly.iter().cycle().skip(1))
+            .fold((0.0, 0.0), |(len, area), (p, q)| (len + p.dist(*q), area + (*p - from).cross(*q - from) / 2.0))
+    };
+    let ((la, aa), (lb, ab)) = (measure(a), measure(b));
+    (la - lb).abs() <= eps * a.len().min(b.len()) as f64 && (aa.abs() - ab.abs()).abs() <= eps * la.min(lb)
+}
+
+/// The closed outline of `vs` as points, its arcs cut into chords at most `tol` away. Unlike
+/// [`Polyline::tessellate`], also for an arc with a radius over a million times `tol`. `None` when
+/// the outline would have more than `limit` points; nothing over that is allocated. A segment is
+/// straight when [`bulge_to_arc`] takes it for straight.
+fn flatten(vs: &[PolyVertex], tol: f64, limit: usize) -> Option<Vec<Vec2>> {
+    let mut out = Vec::with_capacity(vs.len().min(limit));
+    for (v, w) in vs.iter().zip(vs.iter().cycle().skip(1)) {
+        if out.len() >= limit {
+            return None;
+        }
+        out.push(v.p);
+        if bulge_to_arc(v.p, w.p, v.bulge).is_none() {
+            continue;
+        }
+        let (bulge, chord) = (v.bulge, v.p.dist(w.p));
+        // Worked out from the chord, as the center of a large arc is too far away to be exact.
+        // The diameter has the sign of the bulge.
+        let sweep = 4.0 * bulge.atan();
+        let diameter = chord * (1.0 + bulge * bulge) / (2.0 * bulge);
+        let gap = diameter.abs() * sweep * sweep / 16.0;
+        let n = (1..4096_u32).find(|&n| gap <= tol * f64::from(n) * f64::from(n)).unwrap_or(4096);
+        if out.len().saturating_add(n as usize - 1) > limit {
+            return None;
+        }
+        let tangent = v.p.angle_to(w.p) - sweep / 2.0;
+        out.extend((1..n).map(|i| {
+            let turn = sweep / 2.0 * f64::from(i) / f64::from(n);
+            Vec2::polar(v.p, diameter * turn.sin(), tangent + turn)
+        }));
+    }
+    Some(out)
+}
+
+/// Whether two closed loops follow the same outline once within `eps`, wherever each one starts,
+/// whichever way it runs and however its edges are split.
+fn same_outline(a: &[PolyVertex], b: &[PolyVertex], eps: f64) -> bool {
+    if same_vertices_within(a, b, LOOP_EPS, MAX_OUTLINE_WORK) {
+        return true;
+    }
+    // Each flattened outline has at least as many points as the loop has vertices, so these limits
+    // keep the pairs of edges within `MAX_OUTLINE_WORK` before anything large is allocated.
+    let Some(pa) = flatten(a, eps * 0.1, MAX_OUTLINE_WORK / b.len().max(1)) else { return false };
+    let Some(pb) = flatten(b, eps * 0.1, MAX_OUTLINE_WORK / pa.len().max(1)) else { return false };
+    same_measure(&pa, &pb, eps) && runs_along(&pa, &pb, eps) && runs_along(&pb, &pa, eps)
+}
+
+/// How far the chords [`closed_loop`] gives for `e` may lie from its curve.
+fn chord_error(e: &cadcraft_doc::Entity) -> f64 {
+    match &e.kind {
+        EntityKind::Ellipse(el) => el.major.xy().len() * 1e-3,
+        EntityKind::Spline(_) => 1e-3,
+        _ => 0.0,
+    }
+}
+
+/// Link the loops of `h` to closed objects with the same outline: the `boundary` objects when given,
 /// otherwise any in the hatch's space. Returns the number of loops left without an object.
 fn link(d: &Drawing, handle: Handle, h: &mut Hatch, boundary: Option<&[Handle]>, budget: &mut usize) -> usize {
     let space = d.space_of(handle);
@@ -118,14 +234,14 @@ fn link(d: &Drawing, handle: Handle, h: &mut Hatch, boundary: Option<&[Handle]>,
             continue;
         }
         *budget -= 1;
-        let lb = Bounds2::from_points(outline(l));
+        let lb = Polyline { vertices: l.vertices.clone(), closed: true }.bounds();
         let eps = 1e-4 * (1.0 + lb.width() + lb.height());
         let mut fits = |e: &cadcraft_doc::Entity| {
             let eb = entity_bounds_cached(d, e, 0, &mut cache);
             e.handle != handle
                 && eb.min.dist(lb.min) <= eps
                 && eb.max.dist(lb.max) <= eps
-                && closed_loop(d, e).is_some_and(|vs| same_shape(&vs, &l.vertices))
+                && closed_loop(d, e).is_some_and(|vs| same_outline(&vs, &l.vertices, 2.0 * eps + chord_error(e)))
         };
         let found = match boundary {
             Some(hs) => hs.iter().filter_map(|h| d.entity(*h)).find(|e| fits(e)).map(|e| e.handle),
@@ -359,12 +475,44 @@ fn check_numbers(p: &Value) -> Result<()> {
     }
 }
 
+#[derive(Default)]
+struct BoundaryChanges {
+    added: Vec<HatchLoop>,
+    object_start: usize,
+    removed: Vec<usize>,
+}
+
+impl BoundaryChanges {
+    fn objects(&self) -> &[HatchLoop] {
+        &self.added[self.object_start..]
+    }
+
+    fn apply(&self, d: &Drawing, handle: Handle, h: &mut Hatch, p: &Value, budget: &mut usize) -> Result<Option<String>> {
+        let preserve_links = h.associative && !self.objects().is_empty() && h.loops.iter().any(|l| !l.sources.is_empty());
+        edit_loops(h, &self.added, &self.removed)?;
+        if h.associative && h.loops.iter().any(|l| l.sources.is_empty()) && p.get("associative").and_then(Value::as_bool) != Some(false) {
+            let missing = link(d, handle, h, None, budget);
+            if missing != 0 {
+                if preserve_links {
+                    return Err(bad(
+                        "hatchedit",
+                        "a boundary cannot be linked. Select another boundary or explicitly make the hatch non-associative",
+                    ));
+                }
+                detach(h);
+                return Ok(Some(format!("Hatch {}: {missing} new boundary loop(s) could not be linked; it is now non-associative.", handle.hex())));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Boundary changes are prepared before any hatch is edited, so a bad pick cannot leave a
 /// partially changed drawing. Loop numbers refer to the hatch before this request.
-fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchLoop>, Vec<usize>)> {
+fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<BoundaryChanges> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
     if !["addPoints", "addCorners", "addBoundary", "removeLoops"].into_iter().any(given) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(BoundaryChanges::default());
     }
     if hs.len() != 1 {
         return Err(bad("hatchedit", "edit the boundaries of one hatch at a time"));
@@ -399,9 +547,10 @@ fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchL
             }
         }
     }
+    let object_start = added.len();
     if given("addBoundary") {
         let raw =
-            p.get("addBoundary").and_then(Value::as_array).ok_or_else(|| bad("hatchedit", "`addBoundary` is an array of closed object handles"))?;
+            p.get("addBoundary").and_then(Value::as_array).ok_or_else(|| bad("hatchedit", "`addBoundary` is an array of boundary object handles"))?;
         if raw.len() > MAX_LOOPS {
             return Err(bad("hatchedit", format!("at most {MAX_LOOPS} boundary objects")));
         }
@@ -452,7 +601,19 @@ fn boundary_changes(s: &Session, p: &Value, hs: &[Handle]) -> Result<(Vec<HatchL
             }
         }
     }
-    Ok((added, removed))
+    Ok(BoundaryChanges { added, object_start, removed })
+}
+
+pub(super) fn check_dialog_picks(s: &Session, p: &Value, shown: &[HatchLoop]) -> Result<()> {
+    let hs = hatches(s, p)?;
+    let changes = boundary_changes(s, p, &hs)?;
+    super::check_picked_outlines(changes.objects(), shown)?;
+    let d = s.doc()?;
+    let [handle] = hs.as_slice() else { return Err(bad("hatchedit", "edit the boundaries of one hatch at a time")) };
+    let Some(EntityKind::Hatch(mut h)) = d.entity(*handle).map(|e| e.kind.clone()) else { return Err(bad("hatchedit", "select a hatch")) };
+    let mut budget = MAX_LOOPS;
+    changes.apply(d, *handle, &mut h, p, &mut budget)?;
+    Ok(())
 }
 
 fn edit_loops(h: &mut Hatch, added: &[HatchLoop], removed: &[usize]) -> Result<()> {
@@ -505,7 +666,7 @@ fn edit_loops(h: &mut Hatch, added: &[HatchLoop], removed: &[usize]) -> Result<(
 pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p)?;
     let hs = hatches(s, p)?;
-    let (added, removed) = boundary_changes(s, p, &hs)?;
+    let changes = boundary_changes(s, p, &hs)?;
     let style = match str_param(p, "style") {
         Some(t) => Some(island_style(t).ok_or_else(|| bad("hatchedit", "`style` is \"normal\", \"outer\" or \"ignore\""))?),
         None => None,
@@ -556,14 +717,7 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
     let mut budget = MAX_LOOPS;
     for handle in &hs {
         let Some((EntityKind::Hatch(mut h), extrusion)) = s.doc()?.entity(*handle).map(|e| (e.kind.clone(), e.common.extrusion)) else { continue };
-        edit_loops(&mut h, &added, &removed)?;
-        if h.associative && h.loops.iter().any(|l| l.sources.is_empty()) && p.get("associative").and_then(Value::as_bool) != Some(false) {
-            let missing = link(s.doc()?, *handle, &mut h, None, &mut budget);
-            if missing != 0 {
-                detach(&mut h);
-                notes.push(format!("Hatch {}: {missing} new boundary loop(s) could not be linked; it is now non-associative.", handle.hex()));
-            }
-        }
+        notes.extend(changes.apply(s.doc()?, *handle, &mut h, p, &mut budget)?);
         properties(&mut h, p, local.as_deref());
         if let Some(g) = &grad {
             g.apply(&mut h);
@@ -583,7 +737,8 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
                 if missing == 0 {
                     h = linked;
                 } else {
-                    notes.push(format!("Hatch {}: no boundary object found for {missing} loop(s); it stays non-associative.", handle.hex()));
+                    let kept = if h.associative { "it keeps the links it had" } else { "it stays non-associative" };
+                    notes.push(format!("Hatch {}: no boundary object found for {missing} loop(s); {kept}.", handle.hex()));
                 }
             }
             None => {}
@@ -601,7 +756,10 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             created.extend(new);
         }
-        s.doc_mut()?.modify_entity(*handle, |e| e.kind = EntityKind::Hatch(h))?;
+        s.doc_mut()?.modify_entity(*handle, |e| {
+            e.kind = EntityKind::Hatch(h);
+            super::patfile::end_left_mark(e);
+        })?;
         if bool_or(p, "separate", false) {
             created.extend(separate(s, *handle)?);
         }
@@ -760,7 +918,7 @@ impl Interactive for HatchEditM {
             }
             (Ask::AddPoint, Input::Point(p)) => self.apply(s, json!({ "addPoints": [[p.x, p.y]] })),
             (Ask::AddObject, Input::Pick(hs)) => {
-                let (used, left_out, over, full) = {
+                let (used, closed, left_out, over, full) = {
                     let d = s.doc()?;
                     let mut have: HashSet<Handle> = self.added.iter().copied().collect();
                     let mut open = self.added.iter().filter(|h| d.entity(**h).is_some_and(|e| counts_as_open(d, e))).count();
@@ -780,7 +938,14 @@ impl Interactive for HatchEditM {
                             left_out += 1;
                         }
                     }
-                    let (loops, used) = boundary_loops(d, &self.added)?;
+                    let (loops, used) = match boundary_loops(d, &self.added) {
+                        Ok(traced) => traced,
+                        Err(e) => {
+                            self.added.truncate(before);
+                            s.echo(e.to_string());
+                            return Ok(Step::Continue);
+                        }
+                    };
                     // A hatch has at most MAX_LOOPS loops: the loops these objects close that the
                     // fullest hatch selected doesn't have yet must fit. Otherwise this pick is
                     // taken back, the earlier ones kept, so the objects that fit can still be added.
@@ -805,7 +970,7 @@ impl Interactive for HatchEditM {
                         self.added.truncate(before);
                         (new, room)
                     });
-                    (used, left_out, over, full)
+                    (used, loops.len(), left_out, over, full)
                 };
                 if left_out > 0 {
                     s.echo(format!("At most {MAX_ADDED_OPEN} open curves trace boundaries together; {left_out} more are left out."));
@@ -824,23 +989,33 @@ impl Interactive for HatchEditM {
                     let hs: Vec<String> = std::mem::take(&mut self.added).iter().map(|h| h.hex()).collect();
                     return self.apply(s, json!({ "addBoundary": hs }));
                 }
+                let unused = self.added.iter().filter(|h| !used.contains(*h)).count();
                 s.echo(if self.added.is_empty() {
                     "No closed boundary objects selected.".to_string()
+                } else if closed > 0 {
+                    // Some loops close, but objects beside them close none: Enter adds the loops.
+                    format!(
+                        "{} found, {closed} boundary loop(s); {unused} object(s) close none. Enter adds those loops and leaves those objects out",
+                        self.added.len()
+                    )
                 } else {
                     format!("{} found; they close no boundary yet", self.added.len())
                 });
                 Ok(Step::Continue)
             }
             (Ask::AddObject, Input::Enter) if !self.added.is_empty() => {
-                // Enter adds the boundaries closed so far and leaves out the other objects.
-                let used = boundary_loops(s.doc()?, &self.added)?.1;
-                let hs: Vec<String> = self.added.iter().filter(|h| used.contains(h)).map(|h| h.hex()).collect();
-                if hs.is_empty() {
+                // Only leave curves out when they cannot change the traced outlines. The edit
+                // still refuses unused curves when retaining them is necessary to get that shape.
+                let kept = boundary_objects_kept(s.doc()?, &self.added)?;
+                if kept.is_empty() {
                     s.echo("The selected objects close no boundary.");
                     return Ok(Step::Done);
                 }
-                s.echo(format!("{} selected object(s) close no boundary and are left out", self.added.len() - hs.len()));
-                self.apply(s, json!({ "addBoundary": hs }))
+                let left_out = self.added.len() - kept.len();
+                if left_out > 0 {
+                    s.echo(format!("{left_out} selected object(s) close no boundary and are left out"));
+                }
+                self.apply(s, json!({ "addBoundary": kept.iter().map(|h| h.hex()).collect::<Vec<_>>() }))
             }
             (Ask::AddPoint | Ask::AddObject, Input::Enter) => Ok(Step::Done),
             (Ask::AddPoint | Ask::AddObject, _) => Ok(Step::Continue),

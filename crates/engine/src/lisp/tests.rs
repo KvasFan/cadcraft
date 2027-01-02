@@ -1590,6 +1590,16 @@ fn walking_a_selection_copies_at_most_linearly_many_handles() {
 }
 
 #[test]
+fn ssget_filters_by_the_applications_on_each_entity() {
+    let mut s = session();
+    ok(&mut s, r#"(entmake '((0 . "POINT") (10 0 0 0) (-3 ("OTHER" (1000 . "APP")))))"#);
+    ok(&mut s, r#"(entmake '((0 . "POINT") (10 1 0 0) (-3 ("APP" (1070 . 1)) ("TAG" (1070 . 2)))))"#);
+    assert_eq!(ok(&mut s, r#"(sslength (ssget "X" '((-3 ("APP")))))"#), "1");
+    assert_eq!(ok(&mut s, r#"(eq (entlast) (ssname (ssget "X" '((-3 ("ap*") ("TAG")))) 0))"#), "T");
+    assert_eq!(ok(&mut s, r#"(ssget "X" '((-3 ("APP") ("OTHER"))))"#), "nil");
+}
+
+#[test]
 fn selection_sets_and_filters() {
     let mut s = session();
     ok(&mut s, "(command \"_.CIRCLE\" '(0 0) 1) (command \"_.CIRCLE\" '(10 0) 2) (command \"_.LINE\" '(0 5) '(20 5) \"\")");
@@ -3384,6 +3394,21 @@ fn a_subentity_name_expires_when_its_record_is_rebuilt() {
         .unwrap();
     assert_eq!(ok(&mut s, "(entget c)"), "nil", "the record at that place has another tag now");
     assert_eq!(ok(&mut s, "(list (cdr (assoc 0 (entget (entnext i)))) (cdr (assoc 2 (entget (entnext i)))))"), "(\"ATTRIB\" \"T9\")");
+}
+
+#[test]
+fn line_internal_undo_preserves_existing_insert_record_names() {
+    let mut s = with_attributes(&[("T1", 0, "D1")]);
+    inserted(&mut s, json!({ "T1": "A1" }));
+    s.script("LINE 0,0 10,0\n\n").unwrap();
+    ok(&mut s, "(setq a (entnext i) end (entnext a))");
+    ok(&mut s, r#"(command "_.LINE" "0,20" "10,20" "_U" "")"#);
+    let records = "(list (cdr (assoc 1 (entget a))) (cdr (assoc 0 (entget end))))";
+    assert_eq!(ok(&mut s, records), r#"("A1" "SEQEND")"#);
+
+    // Undo the earlier line while the same INSERT is still present.
+    s.undo().unwrap().unwrap();
+    assert_eq!(ok(&mut s, "(list (entget a) (entget end))"), "(nil nil)");
 }
 
 #[test]

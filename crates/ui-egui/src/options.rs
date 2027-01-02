@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `theme` | `"system"`, `"light"` or `"dark"` |
 //! | `animations` | `"system"`, `"on"` or `"off"`: dialog and menu fades and smoothed scrolling |
-//! | `interfaceLanguage` | `"auto"`, `"en"`, `"uk"`, `"pt-BR"`, `"de"`, `"es"`, `"cs"`, `"sk"`, `"ru"`, `"fr"`, `"zh"`, `"zh-TW"`, `"it"`, `"ko"`, `"sv"`, `"ar"`, `"he"`, `"hu"`, `"tr"`, `"bs"`, `"vi"`, `"el"`, `"ka"`, `"ta"`, `"nl"`, `"pt-PT"`, `"fi"`, `"bn"` or `"th"` |
+//! | `interfaceLanguage` | `"auto"`, `"en"`, `"uk"`, `"pt-BR"`, `"de"`, `"es"`, `"cs"`, `"sk"`, `"ru"`, `"fr"`, `"zh"`, `"zh-TW"`, `"it"`, `"ko"`, `"sv"`, `"ar"`, `"he"`, `"hu"`, `"tr"`, `"bs"`, `"vi"`, `"el"`, `"ka"`, `"ta"`, `"nl"`, `"pt-PT"`, `"fi"`, `"bn"`, `"th"` or `"ja"` |
 //! | `saveFormat` | `"dxf"` or `"dwg"`: the format Save As suggests for new drawings |
 //! | `saveVersion` | `"2000"` … `"2018"`: the version drawings with no file yet are saved in |
 //! | `SAVETIME` | minutes between automatic saves, 0–600 (0: off) |
@@ -28,6 +28,8 @@
 //! | `historyLines` | command-line history lines, 0–12 |
 //! | `commandLineWidth` | the floating command line's width in points, 360–8192; `null`: it follows the drawing area's (default) |
 //! | `modelBackground`, `paperBackground` | `"#rrggbb"`, or `null` for the default |
+//! | `layoutBackground` | around the sheet on layout tabs: `"#rrggbb"`, or `null` for the default |
+//! | `crosshairColor`, `gridMajorColor`, `gridMinorColor`, `autosnapColor`, `autotrackColor` | model space's crosshair, grid lines, AutoSnap marker and AutoTrack vector: `"#rrggbb"`, or `null` for the default |
 //! | `selectionColor` | the colour selected objects are highlighted in: `"#rrggbb"`, or `null` for the theme's |
 //! | `snapMarkerSize` | object snap marker size in points, 5–31 |
 //! | `interfaceScale` | the interface's size, 0.5–3 (1: the system's own) |
@@ -37,19 +39,27 @@
 //! | `FONTALT` | the font that replaces a text style font that can't be found (`""`: the built-in one) |
 //! | `FONTFALLBACK` | fonts searched for characters a text's font lacks, separated by commas |
 //!
+//! JSON replies include `shownLanguage` and, when Japanese falls back to English, `languageWarning`.
+//! The read-only fields are ignored when a reply is submitted as an edit.
+//!
 //! SAVETIME, SAVEFILEPATH and ISAVEBAK are the engine's save settings, kept with the autosave state
 //! rather than in the profile.
 //!
 //! The profile variables, the user's ALIASEDIT aliases and the interface preferences survive
 //! restarts: the host saves [`CadApp::profile_json`] under [`PROFILE_KEY`] next to the interface
-//! prefs and restores it with [`CadApp::load_profile`].
+//! prefs and restores it with [`CadApp::load_profile`]. It also keeps the named
+//! profiles ([`profiles`]: `options.profile`).
 
 mod advanced;
 mod dialog;
 mod dimensions;
 mod locations;
+mod profiles;
+mod profiles_tab;
 
 pub use dialog::dialog;
+pub(crate) use dialog::shows_display;
+pub use profiles::{COMMAND as PROFILE_COMMAND, FIRST, MAX_PROFILES, Profiles};
 
 use egui::Color32;
 use serde_json::{Map, Value, json};
@@ -64,10 +74,11 @@ use crate::theme::{self, ThemePref};
 pub const PROFILE_KEY: &str = "cadcraft.profile";
 
 /// The largest saved profile [`CadApp::load_profile`] reads: everything [`CadApp::profile_json`]
-/// writes — a full ALIASEDIT alias set (up to [`MAX_ALIAS_PROFILE_BYTES`]) and the profile
-/// variables, colours and interface preferences — plus the JSON around them. A valid profile is
-/// never refused; anything larger is corrupt or hostile.
-pub const MAX_PROFILE_BYTES: usize = MAX_ALIAS_PROFILE_BYTES + PROFILE_OVERHEAD_BYTES;
+/// writes — a full ALIASEDIT alias set (up to [`MAX_ALIAS_PROFILE_BYTES`]), the named profiles (up
+/// to [`profiles::MAX_SAVED_BYTES`]) and the profile variables, colours and interface preferences —
+/// plus the JSON around them. A valid profile is never refused; anything larger is corrupt or
+/// hostile.
+pub const MAX_PROFILE_BYTES: usize = MAX_ALIAS_PROFILE_BYTES + profiles::MAX_SAVED_BYTES + PROFILE_OVERHEAD_BYTES;
 
 /// Room for the profile variables, the interface preferences and the JSON around them.
 const PROFILE_OVERHEAD_BYTES: usize = 64 * 1024;
@@ -80,6 +91,10 @@ pub const SNAP_MARKER_SIZES: std::ops::RangeInclusive<f32> = 5.0..=31.0;
 
 /// Interface scales the JSON form accepts (1: the system's own size).
 pub const INTERFACE_SCALES: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+
+/// The drawing-area elements the Drawing Window Colors dialog (Options ▸ Display ▸ Colors...)
+/// colours besides the model and paper backgrounds, by their JSON names.
+pub const WINDOW_COLORS: [&str; 6] = ["layoutBackground", "crosshairColor", "gridMajorColor", "gridMinorColor", "autosnapColor", "autotrackColor"];
 
 /// The dimension variables the Options dialog and the `dimStyle` / `dimDefaults` JSON keys edit:
 /// units and precision, the decimal separator, zero suppression, rounding, prefix and suffix,
@@ -179,6 +194,15 @@ pub struct UiOptions {
     pub model_background: Option<Color32>,
     /// The sheet colour on layout tabs; `None` is white.
     pub paper_background: Option<Color32>,
+    /// Around the sheet on layout tabs; `None` keeps the theme's.
+    pub layout_background: Option<Color32>,
+    /// Model space's crosshair, grid lines, AutoSnap marker and AutoTrack vector; `None` keeps
+    /// the theme's (the crosshair and grid follow the model background).
+    pub crosshair_color: Option<Color32>,
+    pub grid_major_color: Option<Color32>,
+    pub grid_minor_color: Option<Color32>,
+    pub autosnap_color: Option<Color32>,
+    pub autotrack_color: Option<Color32>,
     /// Object snap marker size in points.
     pub snap_marker_size: f32,
     /// The selection highlight colour; `None` keeps the theme's.
@@ -217,6 +241,12 @@ impl Default for UiOptions {
         UiOptions {
             model_background: None,
             paper_background: None,
+            layout_background: None,
+            crosshair_color: None,
+            grid_major_color: None,
+            grid_minor_color: None,
+            autosnap_color: None,
+            autotrack_color: None,
             snap_marker_size: theme::SNAP_MARKER,
             selection_color: None,
             time_sensitive_right_click: true,
@@ -241,7 +271,36 @@ impl UiOptions {
             paper: self.paper_background,
             snap_marker: self.snap_marker_size,
             selection: self.selection_color,
+            crosshair: self.crosshair_color,
+            grid_major: self.grid_major_color,
+            grid_minor: self.grid_minor_color,
+            snap: self.autosnap_color,
+            track: self.autotrack_color,
+            layout_bg: self.layout_background,
         }
+    }
+
+    /// The drawing-area colour called `key` (`modelBackground`, `paperBackground` or one of
+    /// [`WINDOW_COLORS`]); `None` for another name.
+    pub fn color_mut(&mut self, key: &str) -> Option<&mut Option<Color32>> {
+        Some(match key {
+            "modelBackground" => &mut self.model_background,
+            "paperBackground" => &mut self.paper_background,
+            "layoutBackground" => &mut self.layout_background,
+            "crosshairColor" => &mut self.crosshair_color,
+            "gridMajorColor" => &mut self.grid_major_color,
+            "gridMinorColor" => &mut self.grid_minor_color,
+            "autosnapColor" => &mut self.autosnap_color,
+            "autotrackColor" => &mut self.autotrack_color,
+            _ => return None,
+        })
+    }
+
+    /// The user's colour for the element called `key` ([`Self::color_mut`]); `None` keeps the
+    /// default.
+    pub fn color(&self, key: &str) -> Option<Color32> {
+        let mut o = *self;
+        o.color_mut(key).and_then(|c| *c)
     }
 }
 
@@ -265,12 +324,16 @@ fn color_json(c: Option<Color32>) -> Value {
 }
 
 /// Open the dialog for a typed or menu-invoked OPTIONS; run the JSON form for a call with
-/// parameters. `None` if `id` isn't OPTIONS.
+/// parameters; `options.profile` manages the named profiles. `None` if `id` isn't one of them.
 pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    if id == profiles::COMMAND {
+        return Some(profiles::run(app, params));
+    }
     if !matches!(id, "options" | "op" | "preferences") {
         return None;
     }
     if params.is_null() {
+        app.window_colors_open &= shows_display(app.ui.dialog.as_deref());
         app.ui.dialog = Some("options".into());
         return Some(Ok(Value::Null));
     }
@@ -290,6 +353,8 @@ struct UiChanges {
     cmdline_width: Option<Option<f32>>,
     model_background: Option<Option<Color32>>,
     paper_background: Option<Option<Color32>>,
+    /// [`WINDOW_COLORS`] by name.
+    window_colors: Vec<(&'static str, Option<Color32>)>,
     selection_color: Option<Option<Color32>>,
     snap_marker_size: Option<f32>,
     save_version: Option<crate::SaveVersion>,
@@ -367,6 +432,15 @@ fn parse_ui(key: &str, v: &Value, c: &mut UiChanges) -> Result<bool, String> {
             c.save_version = Some(crate::SaveVersion::parse(name.trim()).ok_or("saveVersion must be 2000, 2004, 2007, 2010, 2013 or 2018")?);
         }
         "timeSensitiveRightClick" => c.time_sensitive_right_click = Some(v.as_bool().ok_or("timeSensitiveRightClick must be true or false")?),
+        k if WINDOW_COLORS.contains(&k) => {
+            if let Some(s) = v.as_str()
+                && (s.len() != 7 || !s.starts_with('#'))
+            {
+                return Err(format!("{key} must be \"#rrggbb\" or null"));
+            }
+            let colour = color_param(key, v)?;
+            c.window_colors.extend(WINDOW_COLORS.iter().find(|n| **n == k).map(|n| (*n, colour)));
+        }
         "dimStyle" => c.dim_style = Some(dim_map(key, v)?),
         "dimDefaults" => c.dim_defaults = Some(dim_map(key, v)?),
         "dockCommandLine" => c.dock_command_line = Some(v.as_bool().ok_or("dockCommandLine must be true or false")?),
@@ -437,6 +511,9 @@ fn ui_json(app: &CadApp) -> Map<String, Value> {
     m.insert("modelBackground".into(), color_json(o.model_background));
     m.insert("paperBackground".into(), color_json(o.paper_background));
     m.insert("selectionColor".into(), color_json(o.selection_color));
+    for key in WINDOW_COLORS {
+        m.insert(key.into(), color_json(o.color(key)));
+    }
     m.insert("snapMarkerSize".into(), json!(o.snap_marker_size));
     m.insert("interfaceScale".into(), json!(o.interface_scale));
     m.insert("saveVersion".into(), json!(app.ui.save_version));
@@ -486,13 +563,18 @@ pub fn report(app: &CadApp) -> Value {
     Value::Object(m)
 }
 
+/// Read-only language fields in replies can come back with edits to the preferences.
+fn is_language_report_key(key: &str) -> bool {
+    matches!(key, "shownLanguage" | "languageWarning")
+}
+
 /// The OPTIONS JSON form: validate everything, then change it.
 fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     let Some(obj) = params.as_object() else { return Err("options: expected an object".into()) };
     let mut ui = UiChanges::default();
     let mut engine = Map::new();
     for (k, v) in obj {
-        if !parse_ui(k, v, &mut ui)? {
+        if !is_language_report_key(k) && !parse_ui(k, v, &mut ui)? {
             engine.insert(k.clone(), v.clone());
         }
     }
@@ -534,6 +616,7 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     }
     if let Some(l) = ui.language {
         app.ui.interface_language = l;
+        crate::menus::warn_if_language_font_missing(app);
     }
     if let Some(f) = ui.save_format {
         app.ui.save_format = f;
@@ -559,6 +642,7 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     if let Some(c) = ui.selection_color {
         app.options.selection_color = c;
     }
+    apply_window_colors(&mut app.options, &ui);
     if let Some(n) = ui.snap_marker_size {
         app.options.snap_marker_size = n;
     }
@@ -602,7 +686,9 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
         defaults.extend(style);
         app.session.set_dim_defaults(defaults);
     }
-    Ok(report(app))
+    let mut report = report(app);
+    app.report_interface_language(&mut report);
+    Ok(report)
 }
 
 /// Set `style` on the open drawing's current dimension style: a value the drawing refuses is an
@@ -624,6 +710,15 @@ fn set_current_dim_style(app: &mut CadApp, style: &Map<String, Value>) -> Result
     Ok(())
 }
 
+/// The Drawing Window Colors elements set in `c`, each `None` for its default.
+fn apply_window_colors(o: &mut UiOptions, c: &UiChanges) {
+    for (key, color) in &c.window_colors {
+        if let Some(slot) = o.color_mut(key) {
+            *slot = *color;
+        }
+    }
+}
+
 /// Right-Click Customization's settings (the time-sensitive switch aside) from `c`.
 fn apply_right_click(o: &mut UiOptions, c: &UiChanges) {
     if let Some(ms) = c.right_click_hold_ms {
@@ -638,6 +733,30 @@ fn apply_right_click(o: &mut UiOptions, c: &UiChanges) {
     if let Some(m) = c.right_click_command {
         o.right_click_command = m;
     }
+}
+
+/// The menu bar, bars and panels as a first start shows them; every other preference stays. Both
+/// RESTOREINTERFACE and Reset to Defaults go through here.
+pub(crate) fn restore_layout(app: &mut CadApp) {
+    let d = crate::UiState::default();
+    // The panel arrangement goes through the dock, which also sets the panels' visibility.
+    // Resetting it has no way to fail.
+    let _ = crate::docking::command(app, true, &Value::Null);
+    let ui = &mut app.ui;
+    ui.show_toolbar = d.show_toolbar;
+    ui.show_file_tabs = d.show_file_tabs;
+    ui.show_status_bar = d.show_status_bar;
+    ui.show_command_line = d.show_command_line;
+    // A width set by dragging is part of the arrangement, as the panels' sizes are.
+    ui.cmdline_width = d.cmdline_width;
+    ui.show_viewcube = d.show_viewcube;
+    ui.show_layer_list = d.show_layer_list;
+    ui.toolset_tab = d.toolset_tab;
+    ui.collapsed_groups = d.collapsed_groups;
+    ui.hidden_tools = d.hidden_tools;
+    // Where the host has no native menu bar the in-window one is the only menu: it must be there
+    // (#1240).
+    ui.in_window_menu = !app.native_menus;
 }
 
 /// The interface preferences back to their defaults (the interface language stays).
@@ -662,9 +781,39 @@ fn reset_ui(app: &mut CadApp) {
         last_pgp_dir,
         ..Default::default()
     };
-    // Where the host has no native menu bar the in-window one is the only menu: the reset must
-    // leave it in place (#1240).
-    app.ui.in_window_menu = !app.native_menus;
+    restore_layout(app);
+    reset_interface_settings(app);
+}
+
+/// Automatic saves and backups on, as they are at first. OPTIONS' own reset leaves them alone.
+fn reset_safety() {
+    cadcraft_engine::autosave::set_savetime(cadcraft_engine::autosave::DEFAULT_SAVETIME);
+    cadcraft_engine::autosave::set_isavebak(true);
+}
+
+/// Every preference a profile holds back to its default. The bars, the panels and the rest of the
+/// interface's state stay, and so does the folder for automatic saves, which the host chooses.
+fn reset_preferences(app: &mut CadApp) {
+    let before = app.session.settings.clone();
+    cadcraft_engine::cmd::options::reset(&mut app.session);
+    if app.session.settings != before {
+        app.session.touch();
+    }
+    reset_safety();
+    let d = crate::UiState::default();
+    let ui = &mut app.ui;
+    ui.theme = d.theme;
+    ui.animations = d.animations;
+    ui.save_format = d.save_format;
+    ui.save_version = d.save_version;
+    ui.system_title_bar = d.system_title_bar;
+    ui.history_lines = d.history_lines;
+    reset_interface_settings(app);
+}
+
+/// The interface's settings kept outside [`crate::UiState`], and the system cursor, back to their
+/// defaults.
+fn reset_interface_settings(app: &mut CadApp) {
     // The Dimensions and Files tabs' settings go back to theirs: no saved dimension defaults
     // for new drawings, no alternate or fallback font (the engine's reset clears the template).
     app.session.set_dim_defaults(Map::new());
@@ -678,9 +827,10 @@ impl CadApp {
     /// The user profile kept across restarts, as JSON for the host's storage ([`PROFILE_KEY`]):
     /// the engine's profile variables, the user's aliases (ALIASEDIT, not drawing data) and the
     /// interface preferences the interface prefs ([`CadApp::prefs_json`]) and the desktop
-    /// workspace file (panels, command line) do not already keep.
+    /// workspace file (panels, command line) do not already keep, the current profile's name and
+    /// the other named profiles ([`profiles`]).
     pub fn profile_json(&self) -> String {
-        json!({
+        let mut v = json!({
             "version": 1,
             "sysvars": cadcraft_engine::cmd::options::profile(&self.session),
             "aliases": cadcraft_engine::cmd::file::alias_profile(),
@@ -702,8 +852,15 @@ impl CadApp {
             "FONTALT": cadcraft_fonts::ttf::font_alt(),
             "FONTFALLBACK": cadcraft_fonts::ttf::fallback_fonts(),
             "checkUpdatesAtStart": self.options.check_updates_at_start,
-        })
-        .to_string()
+            "profileName": self.profiles.current,
+            "profiles": self.profiles.saved_json(),
+        });
+        if let Some(m) = v.as_object_mut() {
+            for key in WINDOW_COLORS {
+                m.insert(key.into(), color_json(self.options.color(key)));
+            }
+        }
+        v.to_string()
     }
 
     /// Restore a profile saved by [`Self::profile_json`]. Unknown, malformed or out-of-range
@@ -746,7 +903,10 @@ impl CadApp {
             "FONTALT",
             "FONTFALLBACK",
             "checkUpdatesAtStart",
-        ] {
+        ]
+        .into_iter()
+        .chain(WINDOW_COLORS)
+        {
             if let Some(value) = v.get(key) {
                 let _ = parse_ui(key, value, &mut c);
             }
@@ -763,6 +923,11 @@ impl CadApp {
         }
         if let Some(sel) = c.selection_color {
             self.options.selection_color = sel;
+        }
+        for (key, colour) in &c.window_colors {
+            if let Some(slot) = self.options.color_mut(key) {
+                *slot = *colour;
+            }
         }
         if let Some(n) = c.snap_marker_size {
             self.options.snap_marker_size = n;
@@ -790,18 +955,21 @@ impl CadApp {
         if let Some(defaults) = c.dim_defaults {
             self.session.restore_dim_defaults(defaults);
         }
+        self.profiles.load(&v);
     }
 
     /// The Files tab's settings (process-wide): the default template and the font substitutes. A
-    /// font change redraws the text.
+    /// font change redraws the text; a font setting that stays as it is does not.
     fn apply_file_settings(&mut self, c: &UiChanges) {
+        let fonts = || (cadcraft_fonts::ttf::font_alt(), cadcraft_fonts::ttf::fallback_fonts());
+        let before = fonts();
         if let Some(name) = &c.font_alt {
             cadcraft_fonts::ttf::set_font_alt(name);
         }
         if let Some(list) = &c.font_fallback {
             cadcraft_fonts::ttf::set_fallback_fonts(list);
         }
-        if c.font_alt.is_some() || c.font_fallback.is_some() {
+        if fonts() != before {
             self.session.touch();
         }
     }

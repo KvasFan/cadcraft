@@ -532,6 +532,26 @@ fn an_mtext_box_holds_the_dynamic_columns_its_text_needs() {
     assert!(failures.is_empty(), "{} boxes:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Exact spacing makes the step between lines smaller than a tall line. The estimate, a line ahead of
+/// the drawing here, still counts that line's whole height, so it gives the third column too (#5469).
+#[test]
+fn an_mtext_box_holds_the_column_after_a_tall_line_with_tight_spacing() {
+    let columns = MTextColumns {
+        kind: cadcraft_doc::MTextColumnType::Dynamic,
+        count: 1,
+        gutter: 2.0,
+        height: 4.4,
+        auto_height: true,
+        heights: Vec::new(),
+        flow_reversed: false,
+    };
+    let t = MText { columns: Some(columns), ..mtext(r"vvvvv vvvvv\Px\Px\P{\H3x;A}\Px", 1.0, 1, 1.0, true, 9.0) };
+    let laid = cadcraft_render::layout_mtext_entity(&Drawing::default(), &t).bounds;
+    assert!((laid.width() - 31.0).abs() < 1e-9, "three columns of 9 and two gutters of 2, not {}", laid.width());
+    let b = the_box(&t);
+    assert!(b.expand(1e-6).contains_box(&laid), "box {b:?} misses columns {laid:?}");
+}
+
 /// A count from the total width and a default count with one tall heading. With a word per
 /// line the only extra width should be for the word overhanging the column. When several words
 /// share a line, allow for them to wrap differently in the estimate.
