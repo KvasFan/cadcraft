@@ -303,6 +303,9 @@ const BLOCKING_CAP: u64 = 500_000_000;
 /// steps of the expression too, so Esc reaches it there as well.
 const ANSWER_CAP: u64 = 20_000_000;
 
+/// The notice of a routine that ended because its drawing is no longer the current one.
+pub(crate) const LEFT_DRAWING: &str = "Another drawing became current: the routine ended, and anything after that was not run.";
+
 impl Session {
     /// The LISP environment of the active drawing.
     fn lisp_env_take(&mut self) -> Env {
@@ -555,10 +558,10 @@ impl Session {
                 self.lisp.run = Some(run);
                 return;
             }
-            // The routine belongs to its drawing; another one became active: stop it.
+            // The routine belongs to its drawing; another one became active: end it.
             if self.state().map(|s| s.uid).ok() != Some(run.uid) {
                 self.lisp.run = Some(run);
-                self.lisp_abort("Function cancelled");
+                self.lisp_leave();
                 return;
             }
             let mut env = self.lisp_env_take();
@@ -569,12 +572,16 @@ impl Session {
             // [`Session::typed`] first, never opens a dialog. Restored after the slice, a panic
             // in it included, so a person's later command keeps its own origin.
             let program_input = std::mem::replace(&mut self.program_input, true);
+            // The routine may carry on inside the input that answered it: that point's Z is not
+            // the Z of the points the routine gives next.
+            let point_z = self.point_z.take();
             let outcome = {
                 let machine = &mut run.machine;
                 let mut ctx = Ctx { s: self, env: &mut env };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine.run(&mut ctx, SLICE)))
             };
             self.program_input = program_input;
+            self.point_z = point_z;
             run.string_bytes = value::string_bytes_used();
             let outcome = match outcome {
                 Ok(o) => o,
@@ -612,6 +619,12 @@ impl Session {
                 Outcome::Done(v) => {
                     self.lisp.run = Some(run);
                     self.lisp_end(Ok(v));
+                    return;
+                }
+                // `command` raises this so that nothing catches it; it is no error.
+                Outcome::Error(e) if e.msg == LEFT_DRAWING => {
+                    self.lisp.run = Some(run);
+                    self.lisp_leave();
                     return;
                 }
                 Outcome::Error(e) => {
@@ -669,6 +682,27 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// End a routine whose drawing is no longer current: nothing more of it runs, `*error*`
+    /// included, which would run in the other drawing. It is not a failure: NEW as the
+    /// last step of a routine or a loaded file is ordinary use.
+    fn lisp_leave(&mut self) {
+        let Some(mut run) = self.lisp.run.take() else { return };
+        if self.running.is_some() {
+            self.cancel();
+        }
+        if let Some(mut env) = self.lisp.envs.remove(&run.uid) {
+            env.pending_block = None;
+            self.lisp_flush(&mut env, true);
+            self.lisp.envs.insert(run.uid, env);
+        }
+        // No value to print, and no prompt of this drawing left for one to answer.
+        run.print = false;
+        run.deferred = false;
+        self.lisp.run = Some(run);
+        self.echo(LEFT_DRAWING);
+        self.lisp_end(Ok(Value::Nil));
     }
 
     /// The value a `get…` call takes from the inputs given up front, `None` when they ran out, and
@@ -924,6 +958,13 @@ impl Session {
         })
     }
 
+    /// The world Z of the point a waiting `getdist` measures from, once it has one.
+    pub(crate) fn lisp_dist_z(&self) -> Option<f64> {
+        let Need::Get(req) = self.lisp.run.as_ref()?.waiting.as_ref()? else { return None };
+        let [x, y, z] = req.first.or(req.base).filter(|_| matches!(req.kind, input::GetKind::Dist))?;
+        Some(self.input_ucs().to_wcs3(cadcraft_geom::Vec3::new(x, y, z)).z)
+    }
+
     /// Give an input to a waiting routine. `true` when the routine took it.
     pub(crate) fn lisp_input(&mut self, input: Input) -> bool {
         let Some(req) = self.lisp.run.as_ref().and_then(|r| match &r.waiting {
@@ -1155,6 +1196,11 @@ impl Session {
             self.lisp.steps.undo = kept.undo;
             self.lisp.steps.redo = kept.redo;
         }
+    }
+
+    /// Whether a routine runs and its drawing is no longer the current one.
+    pub(crate) fn lisp_left_its_drawing(&self) -> bool {
+        self.lisp.active && self.state().map(|s| s.uid).ok() != Some(self.lisp.steps.uid)
     }
 
     /// The active drawing's uid when a routine runs in it.

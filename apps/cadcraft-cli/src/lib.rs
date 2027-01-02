@@ -19,6 +19,7 @@ mod perf;
 mod roundtrip;
 mod run;
 mod sample;
+mod send;
 mod template;
 
 #[cfg(test)]
@@ -39,6 +40,7 @@ use run::run_cmds;
 #[cfg(test)]
 use run::{fill_last, returned_handle};
 use sample::sample;
+use send::send;
 
 fn install_io() {
     cadcraft_engine::cmd::file::set_io(cadcraft_engine::cmd::file::IoHooks {
@@ -58,6 +60,16 @@ fn install_io() {
                 .map_err(|e| e.to_string())
         },
         plot: |d, space, opts| cadcraft_io::plotter::plot_noted(d, space, opts).map_err(|e| e.to_string()),
+    });
+    // The same, with a group for each layer when EXPORT asks for one (`layerGroups`).
+    cadcraft_engine::cmd::file::set_layered_io(|d, name, options| {
+        let background = match options.image.background {
+            cadcraft_engine::cmd::file::ImageBackground::Transparent => cadcraft_io::svg::SvgBackground::Transparent,
+            cadcraft_engine::cmd::file::ImageBackground::White => cadcraft_io::svg::SvgBackground::White,
+        };
+        let svg = cadcraft_io::svg::SvgOptions { background, true_size: options.image.true_size };
+        cadcraft_io::write_framed_noted_with_layers(d, name, None, cadcraft_io::svg::SvgLayerOptions { svg, layer_groups: options.layer_groups })
+            .map_err(|e| e.to_string())
     });
     cadcraft_engine::cmd::file::set_image_decoder(|b| cadcraft_io::raster::decode(b).map_err(|e| e.to_string()));
     cadcraft_engine::cmd::file::set_write_as(|d, name, o| {
@@ -138,7 +150,7 @@ where
         Command::Run(a) => a.settings.apply(),
         Command::Mcp(a) => a.settings.apply(),
         Command::Sample(a) => a.settings.apply(),
-        Command::Info(_) | Command::Commands(_) | Command::Perf(_) | Command::Roundtrip(_) => {}
+        Command::Info(_) | Command::Commands(_) | Command::Send(_) | Command::Perf(_) | Command::Roundtrip(_) => {}
     }
     let mut io = Streams::new(out, err);
     let result = match &cli.command {
@@ -146,6 +158,7 @@ where
         Command::Convert(a) => convert(a, &mut io),
         Command::Run(a) => run_cmds(a, &mut io),
         Command::Commands(a) => commands(a, &mut io),
+        Command::Send(a) => send(a, &mut io),
         Command::Mcp(a) => mcp(a),
         Command::Perf(a) => perf(a.target.as_ref(), &mut io),
         Command::Sample(a) => sample(a, &mut io),

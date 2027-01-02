@@ -3,7 +3,7 @@
 
 use cadcraft_doc::{ConstraintKind, EntityKind, Handle, LwPolyline};
 use cadcraft_engine::{Input, Session};
-use cadcraft_geom::{Spline, Vec2};
+use cadcraft_geom::{Ellipse, Polyline, Spline, Vec2};
 use serde_json::{Value, json};
 
 fn h(v: &Value) -> String {
@@ -506,6 +506,90 @@ fn the_json_polyline_precision_is_a_whole_number_from_0_to_99() {
     assert_eq!(a, c);
 }
 
+/// The polyline SPLINEDIT makes of `sp` with PLINECONVERTMODE `mode`.
+fn converted(sp: &Spline, precision: u64, mode: i64) -> LwPolyline {
+    let mut s = Session::new();
+    s.execute("setvar", &json!({ "name": "PLINECONVERTMODE", "value": mode })).unwrap();
+    let id = s.add_entity(EntityKind::Spline(sp.clone())).unwrap().hex();
+    s.execute("splinedit", &json!({ "handle": id, "option": "polyline", "precision": precision })).unwrap();
+    let EntityKind::LwPolyline(pl) = kind(&s, &id) else { panic!("converted") };
+    pl
+}
+
+fn outline(pl: &LwPolyline) -> Polyline {
+    Polyline { vertices: pl.vertices.clone(), closed: pl.closed }
+}
+
+/// The furthest any point of the curve is from the polyline.
+fn curve_to_polyline(sp: &Spline, pl: &LwPolyline) -> f64 {
+    let (lo, hi) = sp.domain();
+    let path = outline(pl);
+    let points = (0..=2000).map(|i| sp.eval(lo + (hi - lo) * f64::from(i) / 2000.0));
+    points.map(|q| path.closest(q).unwrap().dist(q)).fold(0.0, f64::max)
+}
+
+/// The furthest any point of the polyline is from the curve.
+fn polyline_to_curve(sp: &Spline, pl: &LwPolyline) -> f64 {
+    let segments = outline(pl).segments();
+    let points = segments.iter().flat_map(|g| (0..=8).map(move |i| g.at(f64::from(i) / 8.0)));
+    points.map(|q| sp.closest(q).unwrap().dist(q)).fold(0.0, f64::max)
+}
+
+/// Vertices where the polyline changes direction.
+fn corners(pl: &LwPolyline) -> usize {
+    let g = outline(pl).segments();
+    let joints = g.iter().zip(g.iter().skip(1)).chain(g.last().zip(g.first()).filter(|_| pl.closed));
+    joints.filter(|(a, b)| !a.tangent(1.0).near(b.tangent(0.0), 1e-6)).count()
+}
+
+/// PLINECONVERTMODE 1 (#3230): fewer arcs than the straight segments of mode 0 at the same
+/// precision, no further from the curve, from end to end, and smooth wherever the curve is.
+#[test]
+fn plineconvertmode_1_turns_splines_into_tangent_arcs() {
+    let v = Vec2::new;
+    let wave = [v(0.0, 0.0), v(50.0, 40.0), v(100.0, 0.0), v(150.0, 40.0)];
+    let kinked = [v(0.0, 0.0), v(50.0, 40.0), v(100.0, 0.0), v(100.0, 0.0), v(150.0, 40.0), v(200.0, 30.0)];
+    let ellipse = Ellipse::full(v(5.0, 5.0), v(30.0, 10.0), 0.4);
+    for (name, sp, kinks) in [
+        ("open", Spline::from_fit(&wave, false), 0),
+        ("closed", Spline::from_fit(&wave, true), 0),
+        ("kinked", Spline::from_fit(&kinked, false), 1),
+        ("rational", Spline::from_ellipse(&ellipse).unwrap(), 0),
+    ] {
+        for precision in [10, 50] {
+            let (lines, arcs) = (converted(&sp, precision, 0), converted(&sp, precision, 1));
+            assert!(lines.vertices.iter().all(|x| x.bulge == 0.0), "{name}: mode 0 stays straight");
+            assert!(arcs.vertices.len() < lines.vertices.len(), "{name}: {} arcs, {} lines", arcs.vertices.len(), lines.vertices.len());
+            let most = curve_to_polyline(&sp, &lines);
+            let (to, from) = (curve_to_polyline(&sp, &arcs), polyline_to_curve(&sp, &arcs));
+            assert!(to <= most && from <= most, "{name} at {precision}: {to} and {from}, lines {most}");
+            assert_eq!(corners(&arcs), kinks, "{name} at {precision}");
+            assert_eq!(arcs.closed, sp.closed, "{name}");
+            let (lo, hi) = sp.domain();
+            assert!(arcs.vertices[0].p.near(sp.eval(lo), 1e-9), "{name}: starts where the curve does");
+            if !sp.closed {
+                assert!(arcs.vertices.last().unwrap().p.near(sp.eval(hi), 1e-9), "{name}: ends where the curve does");
+            }
+        }
+    }
+}
+
+#[test]
+fn pedit_follows_plineconvertmode_like_splinedit() {
+    let sp = Spline::from_control(vec![Vec2::new(0.0, 0.0), Vec2::new(2.0, 3.0), Vec2::new(4.0, 0.0), Vec2::new(6.0, 3.0), Vec2::new(8.0, 0.0)], 3);
+    let want = converted(&sp, 10, 1);
+    assert!(want.vertices.iter().any(|v| v.bulge != 0.0));
+    for typed in [&["pedit 0,0", "y", "10"][..], &["pedit", "m", "all", "", "y", "10"]] {
+        let mut s = Session::new();
+        s.cmdline("setvar plineconvertmode 1").unwrap();
+        let id = s.add_entity(EntityKind::Spline(sp.clone())).unwrap().hex();
+        for t in typed {
+            s.cmdline(t).unwrap();
+        }
+        assert_eq!(kind(&s, &id), EntityKind::LwPolyline(want.clone()), "{typed:?}: {}", s.prompt_text());
+    }
+}
+
 /// SPLINEDIT Add at an end of an open spline, or past it, keeps the curve: its shape and both end
 /// points. The knot went in at the end parameter itself, which left the curve ending at the origin.
 #[test]
@@ -898,4 +982,247 @@ fn pedit_undo_after_join_is_refused_whole() {
     let before = shapes(&s);
     refused(&mut s, "cannot come back");
     assert_eq!(shapes(&s), before, "the polyline keeps the part that was the line");
+}
+
+fn join_sources() -> [(&'static str, &'static str, Value, i32); 2] {
+    [("splinedit", "spline", json!({"fit":[[0,0],[2,2],[4,0]]}), 2), ("pedit", "pline", json!({"vertices":[[0,0],[4,0]]}), 0)]
+}
+
+#[test]
+fn join_options_refuse_other_spaces() {
+    for (cmd, draw, params, _) in join_sources() {
+        let mut s = Session::new();
+        let source = h(&s.execute(draw, &params).unwrap());
+        s.execute("layout.set", &json!({"name":"Layout1"})).unwrap();
+        let line = h(&s.execute("line", &json!({"points":[[4,0],[8,0]]})).unwrap());
+        let before = s.doc().unwrap().clone();
+        let result = s.execute(cmd, &json!({"handle":source,"option":"join","handles2":[line]}));
+        assert!(result.is_err(), "{cmd}: {result:?}");
+        for hex in [source, line] {
+            let handle = Handle::parse_hex(&hex).unwrap();
+            assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+        }
+    }
+}
+
+#[test]
+fn join_options_refuse_saved_sets_from_another_tab() {
+    check_saved_set(join_sources()[0].clone());
+}
+
+#[test]
+fn join_options_pedit_refuses_saved_sets_from_another_tab() {
+    check_saved_set(join_sources()[1].clone());
+}
+
+fn check_saved_set((cmd, draw, params, y): (&str, &str, Value, i32)) {
+    let mut s = Session::new();
+    let source = h(&s.execute(draw, &params).unwrap());
+    s.execute("layout.set", &json!({"name":"Layout1"})).unwrap();
+    let line = h(&s.execute("line", &json!({"points":[[4,0],[8,0]]})).unwrap());
+    s.cmdline(r#"(setq ss (ssget "_L"))"#).unwrap();
+    s.execute("layout.set", &json!({"name":"Model"})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.cmdline(&format!(r#"(command "{cmd}" (list 2 {y}) "J" ss "")"#)).unwrap();
+    assert!(s.log.iter().any(|l| l.contains("not in the same space")), "{:?}", s.log);
+    let curve = Handle::parse_hex(&source).unwrap();
+    assert_eq!(s.selection(), [curve], "{cmd}");
+    for hex in [source, line] {
+        let handle = Handle::parse_hex(&hex).unwrap();
+        assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+    s.cmdline("R").unwrap();
+    assert_ne!(s.doc().unwrap().entity(curve), before.entity(curve));
+    s.cmdline(r#"(command "J" ss "" "U" "")"#).unwrap();
+    assert_eq!(s.doc().unwrap().entity(curve), before.entity(curve));
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+}
+
+#[test]
+fn join_options_splinedit_uses_a_mixed_set() {
+    check_mixed_set(join_sources()[0].clone());
+}
+
+#[test]
+fn join_options_pedit_uses_a_mixed_set() {
+    check_mixed_set(join_sources()[1].clone());
+}
+
+fn check_mixed_set((cmd, draw, params, y): (&str, &str, Value, i32)) {
+    let mut s = Session::new();
+    let source = Handle::parse_hex(&h(&s.execute(draw, &params).unwrap())).unwrap();
+    let partner = Handle::parse_hex(&h(&s.execute("line", &json!({"points":[[4,0],[8,0]]})).unwrap())).unwrap();
+    s.execute("layout.set", &json!({"name":"Layout1"})).unwrap();
+    let other = Handle::parse_hex(&h(&s.execute("line", &json!({"points":[[8,0],[12,0]]})).unwrap())).unwrap();
+    s.execute("layout.set", &json!({"name":"Model"})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.cmdline(&format!(r#"(command "{cmd}" (list 2 {y}) "J" (ssget "_X") "")"#)).unwrap();
+    assert!(s.doc().unwrap().entity(partner).is_none(), "{cmd}: {:?}", s.log);
+    assert_ne!(s.doc().unwrap().entity(source), before.entity(source));
+    assert_eq!(s.doc().unwrap().entity(other), before.entity(other));
+    s.cmdline(r#"(command "U" "")"#).unwrap();
+    for handle in [source, partner, other] {
+        assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+}
+
+#[test]
+fn join_options_json_leaves_other_spaces_out_of_the_selection() {
+    for (cmd, draw, params, _) in join_sources() {
+        let mut s = Session::new();
+        let source = Handle::parse_hex(&h(&s.execute(draw, &params).unwrap())).unwrap();
+        let partner = Handle::parse_hex(&h(&s.execute("line", &json!({"points":[[4,0],[8,0]]})).unwrap())).unwrap();
+        s.execute("layout.set", &json!({"name":"Layout1"})).unwrap();
+        let other = Handle::parse_hex(&h(&s.execute("line", &json!({"points":[[8,0],[12,0]]})).unwrap())).unwrap();
+        s.execute("layout.set", &json!({"name":"Model"})).unwrap();
+        // PEDIT's selection is what it edits, so its partner is named; SPLINEDIT's is all three.
+        let (selected, join) = if cmd == "pedit" {
+            (vec![source, other], json!({"option":"join","handles2":[partner.hex()]}))
+        } else {
+            (vec![source, partner, other], json!({"option":"join"}))
+        };
+        s.execute("select", &json!({"handles":selected.iter().map(|h| h.hex()).collect::<Vec<_>>()})).unwrap();
+        let before = s.doc().unwrap().clone();
+        let joined = s.execute(cmd, &join).unwrap();
+        assert_eq!(joined["joined"], 1, "{cmd}");
+        assert!(s.doc().unwrap().entity(partner).is_none(), "{cmd}");
+        assert_ne!(s.doc().unwrap().entity(source), before.entity(source));
+        assert_eq!(s.doc().unwrap().entity(other), before.entity(other));
+    }
+}
+
+#[test]
+fn join_options_check_all_of_pedit_multiple() {
+    let mut s = Session::new();
+    let mut picks = Vec::new();
+    for (tab, x) in [("Layout1", 0), ("Layout1", 4), ("Layout2", 8)] {
+        s.execute("layout.set", &json!({"name":tab})).unwrap();
+        let poly = h(&s.execute("pline", &json!({"vertices":[[x,0],[x+4,0]]})).unwrap());
+        picks.push(Handle::parse_hex(&poly).unwrap());
+    }
+    let before = s.doc().unwrap().clone();
+    s.cmdline(r#"(command "PEDIT" "M" (ssget "_X") "" "J" "")"#).unwrap();
+    assert_eq!(s.selection(), [picks[0], picks[2]], "{:?}", s.log);
+    assert_ne!(s.doc().unwrap().entity(picks[0]), before.entity(picks[0]));
+    assert!(s.doc().unwrap().entity(picks[1]).is_none());
+    assert_eq!(s.doc().unwrap().entity(picks[2]), before.entity(picks[2]));
+    s.cmdline("U").unwrap();
+    assert_eq!(s.selection(), picks);
+    for handle in picks {
+        assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+}
+
+#[test]
+fn join_options_refuse_isolated_polylines_in_pedit_multiple() {
+    let mut s = Session::new();
+    let mut picks = Vec::new();
+    for (tab, x) in [("Layout1", 0), ("Layout2", 4)] {
+        s.execute("layout.set", &json!({"name":tab})).unwrap();
+        let poly = h(&s.execute("pline", &json!({"vertices":[[x,0],[x+4,0]]})).unwrap());
+        picks.push(Handle::parse_hex(&poly).unwrap());
+    }
+    let before = s.doc().unwrap().clone();
+    s.cmdline("PEDIT M").unwrap();
+    s.input(Input::Pick(picks.clone())).unwrap();
+    for token in ["", "J", ""] {
+        s.cmdline(token).unwrap();
+    }
+    assert!(s.log.iter().any(|l| l.contains("not in the same space")), "{:?}", s.log);
+    assert_eq!(s.selection(), picks);
+    for &handle in &picks {
+        assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+    s.cmdline("R").unwrap();
+    for &handle in &picks {
+        assert_ne!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+    for token in ["J", "1", "U", ""] {
+        s.cmdline(token).unwrap();
+    }
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    for handle in picks {
+        assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+}
+
+#[test]
+fn join_options_check_all_sources_before_conversion() {
+    let mut s = Session::new();
+    let first = h(&s.execute("line", &json!({"points":[[0,0],[4,0]]})).unwrap());
+    let partner = h(&s.execute("line", &json!({"points":[[4,0],[8,0]]})).unwrap());
+    s.execute("layout.set", &json!({"name":"Layout1"})).unwrap();
+    let last = h(&s.execute("line", &json!({"points":[[8,0],[12,0]]})).unwrap());
+    let before = s.doc().unwrap().clone();
+    let result = s.execute("pedit", &json!({"handles":[first,last],"option":"j","join":[partner]}));
+    assert!(result.is_err());
+    for hex in [first, partner, last] {
+        let handle = Handle::parse_hex(&hex).unwrap();
+        assert_eq!(s.doc().unwrap().entity(handle), before.entity(handle));
+    }
+}
+
+#[test]
+fn join_options_ignore_missing_partners_in_the_block_editor() {
+    for (cmd, draw, params, _) in join_sources() {
+        let mut s = Session::new();
+        let seed = h(&s.execute("line", &json!({"points":[[0,5],[1,5]]})).unwrap());
+        s.execute("block", &json!({"name":"Path","base":[0,0],"handles":[seed]})).unwrap();
+        s.execute("bedit", &json!({"name":"Path"})).unwrap();
+        let source = h(&s.execute(draw, &params).unwrap());
+        let line = h(&s.execute("line", &json!({"points":[[4,0],[8,0]]})).unwrap());
+        let joined = s.execute(cmd, &json!({"handle":source,"option":"join","handles2":["FFFF",line]})).unwrap();
+        assert_eq!(joined["joined"], 1);
+    }
+}
+
+/// #5626: a Join refused for a closed polyline goes back to the options, not to its selection
+/// where every Enter repeats the refusal.
+#[test]
+fn a_join_refused_for_a_closed_polyline_returns_to_the_options() {
+    let mut s = Session::new();
+    let square = pline(&mut s, json!([[0, 0], [10, 0], [10, 10]]), true);
+    let line = h(&s.execute("line", &json!({ "points": [[0, 0], [-5, 0]] })).unwrap());
+    let handle = |hex: &str| Handle::parse_hex(hex).unwrap();
+    let before = polys(&s);
+
+    s.set_selection(vec![handle(&square)]);
+    s.cmdline("PEDIT").unwrap();
+    let options = s.prompt_text();
+    s.cmdline("J").unwrap();
+    s.input(Input::Pick(vec![handle(&line)])).unwrap();
+    let mark = s.log_mark();
+    s.input(Input::Enter).unwrap();
+    assert!(s.log_since(mark).iter().any(|m| m.contains("closed polyline")), "{:?}", s.log_since(mark));
+    assert_eq!(s.prompt_text(), options);
+    assert_eq!(polys(&s), before);
+    // Another Join works once the polyline is open, with nothing kept from the refused one.
+    s.cmdline("O").unwrap();
+    s.cmdline("J").unwrap();
+    s.input(Input::Pick(vec![handle(&line)])).unwrap();
+    s.cmdline("").unwrap();
+    assert_eq!(s.doc().unwrap().model.len(), 1, "the line is joined in");
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none());
+}
+
+/// #5626: after a script whose last line ran into the refusal, PEDIT waits at its options, so one
+/// more Enter ends it; the JSON form refuses too, and neither changes anything.
+#[test]
+fn a_script_join_on_a_closed_polyline_is_not_left_at_the_selection() {
+    let mut s = Session::new();
+    let square = pline(&mut s, json!([[0, 0], [10, 0], [10, 10]]), true);
+    let line = h(&s.execute("line", &json!({ "points": [[0, 0], [-5, 0]] })).unwrap());
+    let before = polys(&s);
+    assert!(s.execute("pedit", &json!({ "handle": square, "option": "join", "handles2": [line] })).is_err());
+    assert_eq!((polys(&s), s.doc().unwrap().model.len()), (before.clone(), 2));
+
+    s.set_selection(vec![Handle::parse_hex(&square).unwrap()]);
+    let mark = s.log_mark();
+    s.script("PEDIT\nJ\nALL\n\n").unwrap();
+    let refused = s.log_since(mark).iter().filter(|m| m.contains("closed polyline")).count();
+    assert_eq!(refused, 1, "{:?}", s.log_since(mark));
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    assert_eq!((polys(&s), s.doc().unwrap().model.len()), (before, 2));
 }

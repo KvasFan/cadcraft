@@ -35,6 +35,8 @@ mod dwg_active_layout;
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 mod dwg_block_name_case;
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+mod dwg_colour_book;
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 mod dwg_hatch_ellipse;
 #[cfg(not(target_arch = "wasm32"))]
 mod dwg_header_vars;
@@ -52,6 +54,7 @@ mod dwg_table_cell_height;
 #[cfg(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")))]
 mod dwg_unavailable;
 mod dwt_template;
+mod dxf_fidelity;
 mod dxf_versions;
 mod dynblock_array;
 mod dynblock_hidden_attribs;
@@ -117,6 +120,7 @@ mod named_page_setups;
 mod ole2frame_roundtrip;
 #[cfg(not(target_arch = "wasm32"))]
 mod ole_frame;
+mod ordinate_direction;
 mod paperview_marker;
 mod passthrough_image_roundtrip;
 mod pdf_fill_outline;
@@ -155,6 +159,8 @@ mod spline_fit_data;
 mod split_entities_section;
 mod style_typeface;
 mod svg_arc_budget;
+mod svg_cubic_chain;
+mod svg_curves;
 mod svg_ellipse_transform_axis;
 mod svg_images;
 mod svg_tiny_extents;
@@ -184,4 +190,6 @@ mod window_plot_build;
 mod wipeout_frame;
 mod wipeout_rectangle;
 mod xclip_roundtrip;
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+mod xdata_dwg_text_limit;
 mod xref_roundtrip;

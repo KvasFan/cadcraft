@@ -13,9 +13,9 @@
 
 use super::{Builder, Ctx, Ink, ink, max_scale};
 use cadcraft_color::{Color, Rgb};
-use cadcraft_doc::library::{PatternLine, effective_hatch_pattern_scale, pattern_for};
+use cadcraft_doc::library::{PatternLine, drawn_lines as library_lines, effective_hatch_pattern_scale};
 use cadcraft_doc::{Drawing, Entity, Gradient, Hatch};
-use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, point_in_polygon};
+use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Segment, Vec2, arc_segments, point_in_polygon};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Draw a hatch entity: `rgb` is its resolved colour, `tol` the chord tolerance.
@@ -37,6 +37,7 @@ pub(super) fn draw(b: &mut Builder, ctx: &Ctx, e: &Entity, h: &Hatch, rgb: Ink, 
     let (loops, region, coarser) = drawn_region(h, tol, b.opts.coarser_hatches, b.opts.fill && (solid || h.background.is_some()));
     let tris = region.map(|(tris, whole)| {
         b.list.truncated |= !whole;
+        b.list.left_out |= !whole;
         tris
     });
     if solid {
@@ -67,6 +68,7 @@ pub(super) fn draw(b: &mut Builder, ctx: &Ctx, e: &Entity, h: &Hatch, rgb: Ink, 
         if let Some(loops) = resampled {
             let (again, whole) = super::fill::triangulate_evenodd_whole(&loops);
             b.list.truncated |= !whole;
+            b.list.left_out |= !whole;
             tris = again;
         }
         b.tris(ctx, ink(bg, layer_color, ctx.block_color), &tris);
@@ -295,6 +297,34 @@ pub fn styled_loops_preserving_arcs(h: &Hatch, tol: f64) -> Option<(Vec<(usize, 
     let mut budget = cadcraft_geom::MAX_TESSELLATED_POINTS;
     let roled = sample_loops(h, |p| p.tessellate_preserving_arcs(tol, &mut budget))?;
     Some(apply_style(h, roled))
+}
+
+/// Passes over its own vertices that one loop may take in [`nesting_depths`], most of them in [`interior_point`].
+const LOOP_PASSES: usize = 3 * MAX_PROBE_HEIGHTS;
+
+/// Whether sampling the loops of `h` at `tol` and finding their [`nesting_depths`] visits at most about `max_work` vertices.
+/// The points are counted from the arcs, without sampling them. Exact copies of a loop count once, and finding
+/// them costs one unit per vertex.
+pub fn nesting_work_within(h: &Hatch, tol: f64, max_work: usize) -> bool {
+    let fits = |loops: usize, points: usize| points.saturating_mul(loops.saturating_add(LOOP_PASSES)) <= max_work;
+    // Finding the copies reads every vertex once, and nothing else is charged for them.
+    if h.loops.iter().fold(0_usize, |n, l| n.saturating_add(l.vertices.len())) > max_work {
+        return false;
+    }
+    let (mut loops, mut points) = (0_usize, 0_usize);
+    sample_loops(h, |p| {
+        loops += 1;
+        for s in p.segments() {
+            points = points.saturating_add(match s {
+                Segment::Arc { arc, .. } => arc_segments(arc.radius, arc.sweep(), tol).max(2),
+                Segment::Line(_) => 1,
+            });
+        }
+        // A closed loop ends on its first point again.
+        points = points.saturating_add(1);
+        fits(loops, points).then(Vec::new)
+    })
+    .is_some()
 }
 
 fn sample_loops(h: &Hatch, mut sample: impl FnMut(Polyline) -> Option<Vec<Vec2>>) -> Option<Vec<(usize, bool, Vec<Vec2>)>> {
@@ -639,11 +669,7 @@ pub const SOLID_COVERAGE: f64 = 2.0;
 /// The line families a hatch draws with: the lines its file defined (as its author's CAD drew
 /// them), else the library's pattern of that name as drawn in `d`, else ANSI31.
 fn lines_of(d: &Drawing, h: &Hatch) -> Vec<PatternLine> {
-    if h.pattern_lines.is_empty() {
-        pattern_for(d, &h.pattern).or_else(|| pattern_for(d, "ANSI31")).map(|p| p.lines).unwrap_or_default()
-    } else {
-        h.pattern_lines.iter().take(MAX_PATTERN_LINES).cloned().collect()
-    }
+    if h.pattern_lines.is_empty() { library_lines(d, &h.pattern) } else { h.pattern_lines.iter().take(MAX_PATTERN_LINES).cloned().collect() }
 }
 
 /// True when, at `px` hatch units per pixel, the pattern covers its area on screen, so drawing
