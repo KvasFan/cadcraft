@@ -358,6 +358,26 @@ fn a_selection_made_first_is_the_boundary_and_ok_hatches_it() {
     assert!(app.session.doc().unwrap().model.iter().any(|e| matches!(e.kind, cadcraft_doc::EntityKind::Hatch(_))));
 }
 
+/// "Add: Select objects" after a selection made first: the picks join its boundary, and are not
+/// refused as outlines that differ from the ones shown.
+#[test]
+fn an_object_picked_joins_a_selection_made_first() {
+    use cadcraft_engine::Input;
+    let (mut s, first) = session_with_rect();
+    s.execute("rectang", &json!({ "p1": [20, 0], "p2": [30, 10] })).unwrap();
+    let second = *s.doc().unwrap().model.handles().last().unwrap();
+    s.set_selection(vec![first]);
+    let mut app = CadApp::new(s, Services::default());
+    open_create(&mut app, false);
+    start_pick(&mut app, PickMode::Objects);
+    app.session.input(Input::Pick(vec![second])).unwrap();
+    app.session.input(Input::Enter).unwrap();
+    resume(&mut app);
+    let st = app.hatch_dlg.clone().unwrap();
+    assert_eq!((st.handles, st.error), (vec![first, second], None));
+    assert!(ok(&mut app));
+}
+
 /// "Pick points" on a figure's four vertices: the dialog gets their boundary and OK hatches it.
 #[test]
 fn picking_a_figures_vertices_gives_the_dialog_its_boundary() {
